@@ -27,21 +27,19 @@ views follow during the feedback period; they do not delay that delivery.
   queue delay and renderer frames during More options, playback-popover closure
   and maximize/restore. Verify the opt-in timing report during a real delayed
   event and normal shutdown.
-- [ ] **Native caption visual acceptance.** Verify the integrated caption's
-  materials against the underlying page in both themes on the matching Windows
-  package, including modal surfaces and maximize/restore.
-  Verify shared typography, launcher sidebar collapse and the setup action
-  through the actual Native windows.
-  Restore touch dragging with host-owned gestures; keep CSS drag regions disabled.
+- [ ] **Native caption visual acceptance.** Restore touch dragging with host-owned
+  gestures and keep CSS drag regions disabled. On the matching Windows package,
+  compare caption materials with the underlying page in both themes, including modal
+  surfaces and maximize/restore. Check touch dragging, shared typography, launcher
+  sidebar collapse and the setup action in the Native windows.
 - [ ] **Missing chat thumbnails.** On the reporting setup, trace the message
   through stored history, media clearing and rendering. Check whether the
   failure affects older history, new messages or both.
-- [ ] **Webpage startup and seek delays.** On the reporting source, identify the
-  delivery path and measure time to the first read, connection and picture.
-  Trace stalls and position realignment after seeking through Sync watching.
-  Define the delivery owner's outcome for a completed route search before adding
-  a terminal Watch state; a missing upstream alone also covers pending attempts
-  and capacity that can become available.
+- [ ] **Webpage startup and seek delays.** Define how the delivery owner
+  distinguishes an exhausted route search from a pending attempt or a wait for
+  capacity before adding a terminal Watch state. On the reporting source, identify
+  the delivery path, measure time to the first read, connection and picture, and
+  trace stalls and position realignment after seeking through Sync watching.
 - [ ] **Browser session ownership.** Continue accepted
   [ADR-0015](./adr/0015-browser-session-lifetime-owners.md) with follow-latest,
   operation feedback and the remaining capture, embed
@@ -53,41 +51,38 @@ views follow during the feedback period; they do not delay that delivery.
   playback and produces audible sound on physical hardware. Reuse the
   [Driver and SDK controls](./research/network-lab.md#native-desired-capacity);
   keep cross-flow allocation separate from SDK congestion control and frame admission.
-- [ ] **Apple UDP source selection.** Include the merged
+- [ ] **Apple UDP source selection.** Record patch ownership for the
   [Apple IPv4 source-selection fix](https://github.com/n0-computer/noq/pull/912)
-  in macOS acceptance before changing the UDP dependency. Keep patch ownership
   in the [Native provenance](../prototype/channel-native/README.md#rtc-dependency).
-- [ ] **Audio device acceptance.** Verify physical output selection, unplugging
-  and recovery across shared players. Keep failures actionable without silently
-  changing the selected device. Check audible message alerts with the Windows
-  App focused and in the background, including when it is visible but unfocused
-  or behind another fullscreen window. Check alert suppression while its room's
-  conversation popout is focused. Compare throw sounds in their intended window
-  states. Room microphones, source audio inputs and system-output capture retain
-  their separate scopes.
+  Verify this fix on macOS before changing the UDP dependency.
+- [ ] **Audio device acceptance.** Verify physical output selection across shared
+  players. Unplug the selected device and check that the waiting player offers a
+  device choice, retains the selection and recovers on replug. Check audible message
+  alerts with the Windows App focused and in the background, including when it is
+  visible but unfocused or behind another fullscreen window. Check alert suppression
+  while its room's conversation popout is focused. Compare throw sounds in their
+  intended window states. Room microphones, source audio inputs and system-output
+  capture retain their separate scopes.
 - [ ] **Capture device loss.** On real hardware, validate what a Windows share
   does when its graphics device is lost (`capture/gpu.rs`, `capture/frames.rs`),
   then state the accepted behaviour in the
-  [media standard](./standards/media-quality.md). The published line states a
-  rule; 3.0 has the code path and no accepted description.
-- [ ] **Webpage source selection and watching continuity.** Complete
-  matching-package GUI checks for document navigation, popup selection,
-  consecutive source replacements and a viewer reselecting its local video.
-  Verify retained viewing, retired media grants and window-group closure through
-  the actual Native windows. After an explicit stop, verify the waiting tile,
-  viewer dismissal and a separately started share that requires a new Watch
-  action. Keep member-site field acceptance separate.
-  Verify changing the selected video or its media source through private
-  preview, confirmation and cancellation on the reporting website.
-  Prevent automatic selection of an advertisement from the selected player's
-  frame. Resource request order does not associate a blob player with its video;
-  establish that association or validate a selection policy on actual sources
-  before adopting a duration cutoff.
-- [ ] **Webpage viewer readiness.** Reproduce reports of a loading viewer shown
-  as already watching, including Native original-page playback. Keep membership
-  distinct from proved playable media in the viewer surface and participant list.
-  Distinguish initial preparation from later buffering using the current
-  player's presentation proof. Share the UI long-wait rule with site entry.
+  [media standard](./standards/media-quality.md).
+- [ ] **Webpage source selection and watching continuity.** Trace which resource
+  supplies the selected blob player to prevent automatic selection of an
+  advertisement from the same frame. If request order is the only evidence, validate
+  a selection policy on actual sources before adopting a duration cutoff. On the
+  matching Windows package, check document navigation, popup selection, consecutive
+  source replacements and local video reselection in the Native windows. Verify
+  retained viewing, retired media grants and window-group closure. After an explicit
+  stop, verify the waiting tile, viewer dismissal and a separately started share
+  that requires a new Watch action. On the reporting website, change the video or
+  its media source through private preview, confirmation and cancellation. Keep
+  member-site field acceptance separate.
+- [ ] **Webpage viewer readiness.** Distinguish initial preparation from later
+  buffering using the current player's presentation proof. Use the site entry's
+  long-wait rule in the Watch player. On the reporting setup, reproduce a loading
+  viewer shown as already watching, including Native original-page playback. Compare
+  the viewer surface and participant list with membership and actual playback.
 - [ ] **Virtual LAN invitation and page access.** For intermittent Android 2.x
   failures across browsers, correlate the selected virtual address, effective
   firewall rules and incoming requests. Establish whether page access or media
@@ -99,15 +94,12 @@ views follow during the feedback period; they do not delay that delivery.
   Host capture and encoding continue during the observed cycle.
 - [ ] **Original webpage closes when a viewer joins.** On the reporting Windows
   setup, correlate the stop reason with the activity, selected page and App
-  control connection. Preserve original-page playback when the selected video
-  element changes its resource URL; keep media-byte grants bound to the selected
-  resource. [Original-page controls](./verification-status.md#current-evidence)
+  control connection. [Original-page controls](./verification-status.md#current-evidence)
 - [ ] **Freeze the first public 3.0 contract.** Decide
   [ADR-0017](./adr/0017-contracts-fixed-before-release.md) against actual readers,
-  writers and release storage fixtures. The
-  [rule for extending interfaces](./standards/versioning.md#extending-interfaces)
-  is set. Complete Browser/App mixed-version artifact acceptance before
-  publication alongside the SDK/Server controls.
+  writers and release storage fixtures. Complete Browser/App mixed-version artifact
+  acceptance before publication alongside the SDK/Server controls, following the
+  [rule for extending interfaces](./standards/versioning.md#extending-interfaces).
   Cover every public reader's message families and nested choices, including
   unchanged snapshots, using its actual receive dispatch and populated fixtures.
   Establish unknown outcomes or tested baseline writer projections before the
@@ -118,20 +110,22 @@ views follow during the feedback period; they do not delay that delivery.
   Browser and SDK readers. Keep API/Bot capabilities within existing actions
   and authority. [Adopted architecture](./adr/0016-shared-rust-core.md) ·
   [Design review](./research/clean-room-design-review.md)
-- [ ] **Remaining ownership reductions.** Preserve platform queue retirement
-  semantics and the destination writer's validation when sharing their owners.
-  Review SQLite single-row storage and a
-  full byte-tree wire change only with their concrete ownership benefit and
-  regression cost; neither is a demonstrated runtime defect.
-- [ ] **Calibrate 3.0 forwarding on independent networks.** Compare the
+- [ ] **Remaining ownership reductions.** Preserve platform queue retirement and
+  destination writer validation when sharing their owners. Verify that a queued
+  revocation takes effect before the reply's recipients are chosen. Review SQLite
+  single-row storage and a full byte-tree wire change only with their concrete
+  ownership benefit and regression cost. Neither is a demonstrated runtime defect.
+- [ ] **Calibrate 3.0 forwarding on independent networks.** Compare capability-based
+  relay ties and grandparent standby reuse before changing either policy. On
+  independent networks, compare the
   [bounded probe and standby policy](./research/channel-forwarding-plan.md#route-planning-procedure)
-  with on-demand routing on Browser/App combinations under matched workloads. Measure time to usable media,
-  coverage, connection attempts, idle cost and disruption. Repeat the
+  with on-demand routing on Browser/App combinations under matched workloads.
+  Measure time to usable media, coverage, connection attempts, idle cost and
+  disruption. Use local diagnostics for aggregate candidate outcomes, first frame
+  and hops. Repeat the
   [file and voice recovery control](./research/network-lab.md#file-forwarding-during-a-room-call)
-  on a shared physical uplink before tuning fanout and retry/standby budgets.
-  Reuse local diagnostics for aggregate candidate outcomes, first frame and hops.
-  Compare capability-based relay ties and grandparent standby reuse before
-  changing either policy; any remotely collected telemetry needs its own decision.
+  on a shared physical uplink before tuning fanout and retry/standby budgets. Any
+  remotely collected telemetry needs its own decision.
 - [ ] **Public Demo room acceptance.** Verify invite-only discovery and entry
   on the deployed public Demo. Check anonymous admission and persisted identity
   growth at the service boundary before choosing additional resource controls.
@@ -181,8 +175,8 @@ views follow during the feedback period; they do not delay that delivery.
   works normally. Compare default-endpoint packets and queue/output progress
   with process loopback on that setup. For [#534](https://github.com/TNTcraftHIM/Piik/issues/534), record the application's
   playback endpoint and capture result before and after first using exclusion.
-  The [output-routing control](./research/media-fidelity.md#windows-output-routing)
-  reproduced the contrast on an alternate endpoint. Each setup still needs its own trace.
+  Use the [output-routing control](./research/media-fidelity.md#windows-output-routing)
+  as the alternate-endpoint baseline for each setup's trace.
 - [ ] **Host UDP errors and blurry viewing.** A reported beta.25 Host repeatedly
   prints Windows network-unreachable error 10051 while a friend can view a blurry
   picture. Identify whether the errors affect the selected media path or other
@@ -200,11 +194,10 @@ views follow during the feedback period; they do not delay that delivery.
 - [ ] **3.0 Windows shared-sound noise.** The reporter confirms electrical or
   crackling sound in beta9/10 as well as beta2, while 2.x sounds normal. Excluding
   the window titled Piik removes it; excluding a silent unrelated window does
-  not. Its selected process identity remains unconfirmed. The
-  [PCM continuity correction](./research/media-fidelity.md#30-pcm-continuity)
-  fixes a separate reproduced defect; verify the updated candidate on the
-  reported setup and whether intended sound remains after exclusion. Neither
-  that correction nor the earlier local-preview fix yet explains the PID-specific report.
+  not. On the reporting setup, identify the selected process and check whether the
+  updated candidate still crackles and intended sound survives exclusion.
+  Distinguish that result from the local-preview fix and the
+  [PCM continuity correction](./research/media-fidelity.md#30-pcm-continuity).
 - [ ] **Release mirror platform integration.** Verify a supported way to create
   the platform's Release tag or trigger its immediate synchronization during
   publication. Do not assume disabling Pull synchronization makes the repository
@@ -215,28 +208,22 @@ views follow during the feedback period; they do not delay that delivery.
   bitrate, colour metadata or filters.
 - [ ] **3.0 iOS/iPadOS room voice feedback.** With noise processing disabled on
   the phone/tablet, a computer listener reports mono sound. Check that device's
-  raw capture channels against its received sound; the shared microphone,
-  two-hop relay and per-person volume paths retain stereo in controlled input.
-  [Media fidelity](./research/media-fidelity.md#30-room-microphone) owns the evidence.
+  raw capture channels against its received sound.
   Keep the published 2.x mono contract separate.
+  [Media fidelity](./research/media-fidelity.md#30-room-microphone)
 - [ ] **Linux capture ends after selection (#499).** Follow
   [#499](https://github.com/TNTcraftHIM/Piik/issues/499) on niri/Wayland with
   GStreamer NVENC. The Browser report records capture ending before connection
   cleanup; obtain the native capture failure to distinguish the encoder and Portal.
-- [ ] **Mouse input stops when Host Chrome is minimized (#502).** The
-  [supplied v2.5.2 reports](https://github.com/TNTcraftHIM/Piik/issues/502)
-  retain the grant and receive authorized mouse events, but Windows `SendInput`
-  rejects a button event and subsequent release attempts. The reporter still
-  sees remote control stop after returning to the desktop in v2.8.0; obtain a
-  matching diagnostic and distinguish mouse from keyboard input. The v2.8.0
-  reporter confirms physical mouse input still works and restoring Host Chrome
-  before disconnection restores control without a new grant. Compare the input
-  stage counters across that minimize/restore interval.
-  Keep the existing grant/release semantics and locate the OS rejection trigger
-  before adding desktop recovery. Any recovery must restore the calling thread's
-  desktop context and release owned handles. The local controlled Chrome trial
-  did not reproduce the failure; reporter-machine SendInput and physical-input
-  acceptance remain open.
+- [ ] **Mouse input stops when Host Chrome is minimized (#502).** On the reporting
+  v2.8.0 setup, obtain a diagnostic across minimize/restore before disconnection.
+  Compare the input stage counters while the physical mouse still works and
+  restoring Host Chrome resumes control under the same grant. Distinguish mouse from
+  keyboard input. Use the Windows `SendInput` button rejection and failed releases
+  in the [supplied v2.5.2 reports](https://github.com/TNTcraftHIM/Piik/issues/502)
+  as the comparison. Locate the OS rejection trigger before adding desktop recovery.
+  Any recovery must preserve grant/release semantics, restore the calling thread's
+  desktop context and release owned handles.
 - [ ] **2.x: return LiveKit to an upstream pin.** Follow
   [upstream #5016](https://github.com/livekit/livekit/pull/5016). Once upstream
   supplies the allocator input Piik needs, verify recovery and remove the
@@ -275,14 +262,14 @@ views follow during the feedback period; they do not delay that delivery.
   replacing the current exclusive launch choice.
 
 - [ ] **Quiet topology improvement.** Decide
-  [ADR-0018](./adr/0018-quiet-topology-improvement.md) after offline replay
-  finds recurring opportunities. Validate Native per-flow limits against
-  receiver playback before admitting automatic trials. Complete the
-  [remaining comparisons](./research/topology-improvement-design.md):
-  Native versus Browser forwarding costs within the voice limit, media-only
-  relay loss with signaling connected, and healthy paths during control
-  recovery. Reuse matching-runtime recovery and late-proof controls.
-  Calibrate candidate budgets and measured benefit on independent networks.
+  [ADR-0018](./adr/0018-quiet-topology-improvement.md) after offline replay finds
+  recurring opportunities. Validate Native per-flow limits against receiver playback
+  before admitting automatic trials. Compare Native and Browser forwarding costs
+  within the voice limit. With signaling connected, measure time to picture after
+  silent relay loss when the fixture leaves alternate paths to normal recovery.
+  Reuse matching-runtime recovery and late-proof controls in the
+  [remaining comparisons](./research/topology-improvement-design.md). Calibrate
+  candidate budgets and measured benefit on independent networks.
 - [ ] **The life of a message.** Decide
   [ADR-0019](./adr/0019-the-life-of-a-message.md): author editing, quote
   behavior and the merge rule for text and reaction changes. Search is not
@@ -296,28 +283,28 @@ views follow during the feedback period; they do not delay that delivery.
   SDK consumers. Editing supplies the first concrete new request; no
   extension interface or generic capability registry is built. A part interface is weighed only by a bounded
   comparison with plain lifecycle-owner extraction.
-- [ ] **Remote-writer route continuity.** Measure writer round-trip time and
-  cold repair on independent networks. The
+- [ ] **Remote-writer route continuity.** For any proposal to continue new room
+  grants while the writer is offline, define their revocation and lifetime
+  separately from physical-pair reuse. Use the
   [local writer control](./research/topology-improvement-design.md#room-writer-turn-cost)
-  found no history scan or persistent write during route turns. Any proposal
-  to continue new room grants while its writer is offline must define their
-  revocation and lifetime separately from physical-pair reuse.
-- [ ] **Prepared-path migration after TURN.** Extend the verified Native
-  transport handoff to full App signaling and independent networks. Correlate
-  selected-path traffic with picture and sound continuity; unknown candidate
-  provenance remains bounded preparation, not a claim that the path is direct.
-- [ ] **Physical keyframe acceptance.** Check Android codec initialization,
-  requested keyframes and rebuilding with the longer interval. Extend the
-  Windows hardware control beyond the tested NVIDIA encoder and short sequence.
-  Compare admitted input and actual output around forced frames and codec priming.
-  Verify the Android NDK output-buffer size and offset contract against the
-  binding and supported API levels before changing the encoder output reader.
+  as the baseline. Measure writer round-trip time and cold repair on independent
+  networks.
+- [ ] **Prepared-path migration after TURN.** Extend the Native transport handoff to
+  full App signaling. Treat unknown candidate provenance as bounded preparation. On
+  independent networks, correlate selected-path traffic with picture and sound
+  continuity during the handoff.
+- [ ] **Physical keyframe acceptance.** Verify the Android NDK output-buffer size
+  and offset contract against the binding and supported API levels before changing
+  the encoder output reader. On Android hardware, check codec initialization,
+  requested keyframes and rebuilding with the longer interval. Extend the Windows
+  hardware control beyond the tested NVIDIA encoder and short sequence. Compare
+  admitted input and actual output around forced frames and codec priming.
 - [ ] **Rust formatting and diagnostics.** At an agreed file handoff, apply a
   separate mechanical format pass and review actionable Clippy findings by owner.
   Keep style-only changes separate from behavior fixes and new lint gates.
-- [ ] **3.0 documentation ownership.** Review remaining research files that
-  differ from their 2.x copies, unused research data and outdated couch markers
-  against current readers and code.
+- [ ] **3.0 documentation ownership.** Review remaining research files that differ
+  from their 2.x copies. Identify which differences current readers or code still
+  need and remove obsolete material.
 - [ ] **Whole-page collaboration.** Choose the intended co-browsing flow before
   extending synchronized playback. Evaluate a shared page with explicitly
   granted page-scoped input and each site's own collaborative links. Reuse the
@@ -350,44 +337,41 @@ views follow during the feedback period; they do not delay that delivery.
   [Controlled switch evidence](./research/network-lab.md#playable-route-improvement)
   Separately compare stable downstream senders during input replacement, measuring
   SDP, keyframes and visible gaps while retaining generation and access fencing.
-- [ ] **Field-test same-room screen recovery.** On restricted networks,
-  compare [on-demand relay](./research/channel-network-design.md#idle-room-peers-for-delivery-recovery)
-  under the [layered-forwarding validation plan](./research/channel-forwarding-plan.md#review-and-validation-plan)
-  after model review. Measure first picture, recovery when a peer leaves, load
-  on an existing call and the cost of finding a path through two idle peers.
-- [ ] **NAT field coverage.** Measure difficult physical networks and sustained
-  concurrent use. [Random-mapping and linear-extension controls](./research/nat-traversal.md#random-mapping-collision-control)
-  Compare parallel surveys and search budgets under the same preparation deadline
-  before changing the accepted limits.
-  Prepare the isolated survey observer independently of the Demo service.
-  Package the survey client only after carrying forward its candidate-window
-  and reply-origin corrections; verify same-IP filtering separately from
-  cross-IP mapping and preserve destination identity in offline replay.
-  Evaluate the isolated allocator proposal against held-out per-destination
-  mappings, including burst allocations and missing observations; then verify a
-  bounded schedule through authenticated preparation and ICE transfer.
-  The [field survey](./research/nat-traversal.md#field-survey-and-search-order)
-  proposes a pool made between two observations, published as a window per
-  address. Compare it under the present deadline. Run a physical pair across
-  a network with a counter per destination on the present search order and
-  default servers. Measure partial-observation recovery and the defaults from several
-  regions after the survey reports missing defaults even with zero or one
-  response. Then compare a wider bounded set that keeps each request's index
-  and treats a step across a gap as unknown.
-  [Allocator controls](./research/nat-traversal.md#allocator-prediction-controls)
-  Verify interface-scoped mDNS candidate resolution before adding a resolver.
-  Define optional Server-port STUN exposure and authenticated ICE dispatch before
-  adding a discovery responder to its existing socket owner.
-- [ ] **Codec capability and efficiency comparison.** Measure actual platform
-  encoder/decoder and Browser capabilities, then compare one available codec
-  with H.264 using synthetic text and motion. Compare hardware and software
-  execution under CPU/GPU contention, separating capture/copy, encoding and
-  network cost. Include compatible H.264 forwarding cost and sustained runtime
-  adaptation; keep congestion control with the RTC owner. Actual GPU-contention
-  measurements are still needed to establish hardware/software switching benefit.
-  AV1/HEVC product integration remains a separate decision. Review the
+- [ ] **Field-test same-room screen recovery.** Review the forwarding model against
+  the
+  [layered-forwarding validation plan](./research/channel-forwarding-plan.md#review-and-validation-plan).
+  On restricted networks, compare
+  [on-demand relay](./research/channel-network-design.md#idle-room-peers-for-delivery-recovery)
+  by measuring first picture, recovery when a peer leaves, load on an existing call
+  and the cost of finding a path through two idle peers.
+- [ ] **NAT field coverage.** Package the corrected survey client. Compare parallel
+  surveys and search budgets under the same preparation deadline before changing the
+  accepted limits.
+  [Random-mapping and linear-extension controls](./research/nat-traversal.md#random-mapping-collision-control)
+  Evaluate the
+  [allocator proposal](./research/nat-traversal.md#allocator-prediction-controls)
+  against held-out per-destination mappings with burst allocations and missing
+  observations, then verify a bounded schedule through authenticated preparation and
+  ICE transfer. Compare the
+  [field survey's proposed pool](./research/nat-traversal.md#field-survey-and-search-order),
+  created between two observations and published as a window per address, under the
+  present deadline. Verify interface-scoped mDNS candidate resolution before adding
+  a resolver. Define optional Server-port STUN exposure and authenticated ICE
+  dispatch before adding a discovery responder to the existing socket owner. On
+  difficult physical networks, measure sustained concurrent use and distinguish
+  same-IP filtering from cross-IP mapping. Run a physical pair on a network with a
+  counter per destination using the present search order and default servers.
+  Measure partial-observation recovery and default-server reachability from several
+  regions. Then compare a wider bounded set that retains each request's index and
+  treats a step across a gap as unknown.
+- [ ] **Codec capability and efficiency comparison.** Review the
   [codec interoperability proposal](./research/webrtc-encoder-pool.md#proposed-codec-interoperability-boundary)
-  before extending codec or conversion implementations.
+  before extending codec or conversion implementations. Measure actual platform
+  encoder/decoder and Browser capabilities. Under CPU/GPU contention, compare
+  hardware and software execution on matched text and motion to establish whether
+  switching helps. Separate capture/copy, encoding and network cost. Include
+  compatible H.264 forwarding cost and sustained runtime adaptation. Keep congestion
+  control with the RTC owner. Decide on AV1/HEVC integration separately.
 - [ ] **Browser content and pool tradeoffs.** Compare text/motion hints through
   the actual startup, clone and pool paths before changing persistent content
   policy. Compare pooled and ordinary Host/relay delivery at matching quality,
@@ -401,28 +385,27 @@ views follow during the feedback period; they do not delay that delivery.
   both negotiation roles with the matching App. Reuse the
   [SDK and runtime controls](./research/nat-traversal.md#native-ice-disconnection-and-send-consent)
   for send-consent expiry, input release and branch recovery.
-- [ ] **Shared-link website coverage.** Extend actual website and official
-  embedded-player coverage toward VideoTogether's playback coverage. Verify
-  source-issued media grants, supported commercial live sources, target Browsers
-  and cross-network delivery. Trace observed responses through frame association
-  before extending discovery. Verify provider restoration in the matching App
-  and explicit audio selection on a real page with multiple AAC tracks.
-  Retry girigirilove when the original player is
-  accessible. Explain the trusted-site scope and local website login before use.
-  [Playback and authority boundaries](./research/channel-network-design.md#synchronized-video-sources) ·
-  [Website evidence](./verification-status.md#current-evidence)
-- [ ] **3.0 Native platform acceptance.** Complete same-room Windows/Android
-  admission, two-way chat, Android image preview and live audio/video on the
-  matched packages. Verify physical Android capture and media-path recovery,
-  and the Windows WebView entry with physical microphones
-  and cameras. Check owner entry through the matching App's launcher, terminal
-  and automatic startup. Investigate the observed WebView renderer exit during room
-  navigation. Exercise macOS Quit, Dock/Finder return, permissions, physical
-  capture, sound and input. Verify Linux hardware encoding and physical sound,
-  and complete the remaining Linux distribution OBS checks. Verify the App
-  source picker and Browser sharing on Cinnamon/X11 without a ScreenCast portal
-  backend before deciding the native capture support scope.
-  [#552](https://github.com/TNTcraftHIM/Piik/issues/552) ·
+- [ ] **Shared-link website coverage.** Trace observed responses to the selected
+  frame before extending discovery. Explain local website login before selection in
+  the Japanese, Korean and Traditional Chinese picker text. Extend actual website
+  and official embedded-player coverage toward VideoTogether's playback coverage.
+  Verify source-issued media grants, supported commercial live sources, target
+  Browsers and cross-network delivery. Verify provider restoration in the matching
+  App and explicit audio selection on a real page with multiple AAC tracks. Retry
+  girigirilove when the original player is accessible.
+  [Playback and authority boundaries](./research/channel-network-design.md#synchronized-video-sources)
+  · [Website evidence](./verification-status.md#current-evidence)
+- [ ] **3.0 Native platform acceptance.** Investigate the WebView renderer exit
+  during room navigation. On the matching Windows and Android packages, check
+  same-room admission, two-way chat, Android image preview and live audio/video.
+  Check owner entry through the Windows launcher, terminal and automatic startup.
+  Verify physical Android capture and recovery after media-path loss, and Windows
+  WebView entry with physical microphones and cameras. Exercise macOS Quit,
+  Dock/Finder return, permissions, physical capture, sound and input. Verify Linux
+  hardware encoding and physical sound, and complete the remaining Linux
+  distribution OBS checks. Check the App source picker and Browser sharing on
+  Cinnamon/X11 without a ScreenCast portal backend before deciding native capture
+  support. [#552](https://github.com/TNTcraftHIM/Piik/issues/552) ·
   [Device evidence](./verification-status.md#device-evidence-boundary) ·
   [Local OBS coverage](./research/room-interactions.md#local-obs-input)
 - [ ] **Enhanced microphone suppression on physical devices (#518).** Compare
@@ -461,9 +444,10 @@ views follow during the feedback period; they do not delay that delivery.
 
 ## Parked Product Work
 
-- **First-Join pacing.** The supported-scale control showed no queue benefit.
-  Reopen only on an observed admission burst that closes a room writer; review
-  the directory visibility and synchronization contract before adding a queue.
+- **First-Join pacing.** Reopen only on an observed admission burst that closes a
+  room writer. Review directory visibility and synchronization before adding a
+  queue. On the same burst, check whether pacing keeps the writer open and preserves
+  each user's permitted directory.
 - **NDI and additional codecs (#535, #530).** Assess NDI through the existing
   OBS/DistroAV-to-WHIP input before considering another native dependency.
   VP9/AV1/SVC support needs a concrete interoperability and resource decision.
@@ -479,9 +463,10 @@ views follow during the feedback period; they do not delay that delivery.
 - **Server TCP media candidates.** Verify pinned SDK framing, Browser
   interoperability and integration with the existing pair owner before proposing
   a transport option. A TCP protocol enum alone does not establish support.
-- **Virtual gamepads beyond Windows.** Verify Linux desktop permissions and
-  physical game recognition. macOS virtual HID needs an entitled App and SDK/runtime
-  checks. [Co-play assessment](./research/room-interactions.md#remote-co-play)
+- **Virtual gamepads beyond Windows.** Check the macOS virtual HID prototype against
+  the SDK. Verify runtime behavior with an entitled Mac App, and check Linux desktop
+  permissions and physical game recognition.
+  [Co-play assessment](./research/room-interactions.md#remote-co-play)
 - **Platform output.** A registered receiver may act as an ordinary Viewer after
   the [platform-output gate](https://github.com/TNTcraftHIM/Piik/blob/main/docs/research/platform-output.md) passes.
 - **Additional languages.** Review community catalogs and rendered UI through
@@ -494,9 +479,13 @@ views follow during the feedback period; they do not delay that delivery.
   reports first-launch blocking; the troubleshooting guide provides a scoped
   opening procedure, not a signing fix. Verify downloaded bundles on a Mac when
   signing becomes available.
-- **Managed Demo hosting.** Keep the existing P2P-only Demo pending a concrete
-  option. [Provider assessment](./operations/website.md#managed-hosting-assessment)
-- **Phone as a Host microphone.** Revisit only for a concrete use case that
-  justifies the [pairing and input boundary](https://github.com/TNTcraftHIM/Piik/blob/e79e658d5f2430e2b40534b1dfe20b2d20d344b0/docs/research/camera-and-microphone.md#phone-microphone-assessment).
+- **Managed Demo hosting.** Keep the P2P-only Demo pending a concrete option. Decide
+  on migration with the owner after comparing full costs and verifying public UDP,
+  stable room authority and persistent SQLite data across a restart.
+  [Provider assessment](./operations/website.md#managed-hosting-assessment)
+- **Phone as a Host microphone.** Revisit only for a concrete use case. Decide
+  whether it justifies
+  [revocable Host pairing and a share-owned input](https://github.com/TNTcraftHIM/Piik/blob/e79e658d5f2430e2b40534b1dfe20b2d20d344b0/docs/research/camera-and-microphone.md#phone-microphone-assessment)
+  beyond the existing microphone selector.
 - **Mobile controlled endpoints.** Separate scope from desktop keyboard/mouse
   control and desktop co-play.
