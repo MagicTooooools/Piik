@@ -291,8 +291,11 @@ cargo +1.91.0 run --manifest-path prototype/channel-server/Cargo.toml --features
 
 On Windows, the App opens the shared interface in its own window using the installed
 system WebView. Window controls belong to the shell; rooms, media and site approval
-keep their existing owners. Closing the main window stops the App and its child
-windows. Pass `--browser` to use the system Browser instead; this is also the fallback
+keep their existing owners. Right-click the main title bar and choose **Hide to tray**
+to hide the main window while your current activity continues. The Piik notification
+area icon opens the same window and its menu offers **Open Piik** and **Quit Piik**.
+Closing the main window stops the App and its child windows, as does **Quit Piik**.
+Pass `--browser` to use the system Browser instead; this is also the fallback
 when the system WebView cannot be created. Other desktop platforms use the Browser.
 The launcher and saved startup choice work in either interface.
 Windows microphone and camera requests use a Piik permission window naming the
@@ -384,7 +387,10 @@ has one bounded deadline, which starts once the Browser's local-network consent
 is no longer pending; a failed fetch alone does not establish that consent was
 denied. An explicit App action waits for that consent. Automatic checks do not:
 while local App access still needs consent or is denied, they treat the App as
-unavailable and ask again on a later attempt. Loopback pages, including App Local,
+unavailable and ask again on a later attempt. In its main WebView2 window, a
+launched site with a selected App port also tries that single port within the
+network deadline when WebView2 reports a pending permission. The App still
+checks the site's approval. Loopback pages, including App Local,
 need no cross-address-space consent, and Browsers without a permission query keep
 the bounded discovery.
 
@@ -479,7 +485,7 @@ remains supported. Other distribution packages still need their own runtime chec
 
 ## Watching video together
 
-Choose **Start sharing → Browser → Watch together**. Paste a playable video link and select
+Choose **Start sharing → Browser → Watch together**. Paste the address. For a direct link or supported embedded player, select
 **Start watching together**. Direct links can point to video files,
 supported HLS streams or clear static DASH (`.mpd`) streams.
 For a YouTube video or Short, play the preview in the official
@@ -490,8 +496,10 @@ webpage entry remains available. A hidden embedded player pauses locally;
 
 With the Windows App connected, **Open webpage and select video**
 opens a separate website window. After loading or signing in, choose the video
-if Piik finds more than one. Open **Playback method** to change how viewers receive
-the selected video, or **Track options** to choose video and audio tracks when offered. Select **Start watching together** to share, or
+you want to share. To pick a source or tracks yourself, expand **Choose the
+playback method yourself** and select the video there. When offered, **Playback
+method** changes delivery and **Track options** lets you choose video and audio
+tracks. Select **Start watching together** to share, or
 **Switch video** to replace your current share. For **Sync video on its webpage**,
 viewers open the same page in their App, select the matching video and confirm
 with **Watch together**. Sources with a direct link let browser viewers try the
@@ -562,8 +570,9 @@ or site entry page collects recent history and samples current media and
 connections. With a linked App, the App saves a ZIP with `page-report.json`
 in the system Downloads folder. App report contents stay on the App side of
 the approved-site connection. Without a linked App, the Browser downloads a
-page JSON. If the App does not reply, use the same control to save a page-only
-JSON that records the missing App report. The page report
+page JSON. If the App reports a save failure, you can retry the combined export
+or choose **Save page report only**. If the App does not reply, the control
+offers the page-only export after a wait. The page report
 is available from `await window.__PIIK_DEBUG__.export()`. The default history
 includes numerical long-frame events and configured ICE service failures.
 Developer mode (`?debug=1`) adds animation-frame gap sampling, raw statistics
