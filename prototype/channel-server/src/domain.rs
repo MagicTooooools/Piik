@@ -685,6 +685,10 @@ impl Domain {
             || self.hub.lock().unwrap().invitation_origin.as_deref() == Some(origin)
     }
 
+    pub(crate) fn invitation_origin(&self) -> Option<String> {
+        self.hub.lock().unwrap().invitation_origin.clone()
+    }
+
     /// The address people outside are invited to changed, or there is none for now. The old one
     /// stops being admitted and every connected session learns the new state in the same turn.
     pub(crate) fn set_invitation_origin(&self, invitation: Option<&str>) -> anyhow::Result<()> {

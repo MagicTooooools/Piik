@@ -10,7 +10,7 @@ import { useProjectLink } from "../lib/use-project-link";
 import { LauncherInterfaceControl } from "../channel/components/ChannelInterfaceControl";
 import { readRoomPreferences, saveRoomPreferences } from "../lib/room-preferences";
 import { AppHeader, DiagnosticsButton } from "../components/living/Header";
-import { LocalConnectionDetails, SiteStartControls } from "../components/living/LauncherForm";
+import { LauncherTemporaryAddress, LocalConnectionDetails, SiteStartControls } from "../components/living/LauncherForm";
 import { LauncherWorkspace } from "../components/living/LauncherWorkspace";
 import { ChannelSettingsDialog } from "../channel/components/ChannelSettingsDialog";
 import { Btn, Pill } from "../components/living/primitives";
@@ -39,6 +39,12 @@ const launcherStateSchema = z.object({
     lanAddress: z.string().optional() }).optional(),
   target: z.string().optional(),
   localCertificate: localCertificateSchema.optional(),
+  // The temporary public address of a running site: on its way, there, or gone, said by the App.
+  invitation: z.discriminatedUnion("state", [
+    z.object({ state: z.literal("acquiring") }),
+    z.object({ state: z.literal("published"), origin: z.string().url(), reachable: z.boolean() }),
+    z.object({ state: z.literal("unavailable"), reason: z.string(), status: z.number().int().nullish() }),
+  ]).optional(),
   starting: z.boolean().optional(),
   reason: z.string().optional(),
   detail: z.string().optional(),
@@ -156,7 +162,8 @@ export function AppLauncherPage() {
           enterOnReady = false;
           if (state.target) void enterOwnedSite(state.windowNavigation, state.controlPort);
         }
-        if (state.starting) timer = setTimeout(() => void readState(), 750);
+        // A site that is starting and an address that is on its way are both read again soon.
+        if (state.starting || state.invitation?.state === "acquiring") timer = setTimeout(() => void readState(), 750);
       })
       .catch(() => {
         if (read.signal.aborted) return;
@@ -276,6 +283,17 @@ export function AppLauncherPage() {
   // One press starts the site as it last started. The record is the App's, so the App builds that
   // start and this page names nothing. A start that fails returns to the form, where its reason
   // and every remedy are.
+  /** One of the two things a person can ask about a temporary address; the App's state says what came of it. */
+  async function askAddress(action: "check" | "replace"): Promise<void> {
+    const finish = beginStateChange();
+    try {
+      await fetch(`/api/client-launcher/address/${action}`, { method: "POST", signal: AbortSignal.timeout(20_000) });
+    } catch { /* The state read next says what the address is now. */ } finally {
+      finish();
+      setReload(value => value + 1);
+    }
+  }
+
   async function reopen(): Promise<void> {
     if (starting) return;
     if (!await startSite("reopen")) setPanel("launch");
@@ -451,6 +469,8 @@ export function AppLauncherPage() {
                 {t("client.launch.localAccessHelp")}
               </a>
             </>}
+            {serverState?.invitation && <LauncherTemporaryAddress address={serverState.invitation}
+              onCheck={() => askAddress("check")} onReplace={() => askAddress("replace")} />}
             {serverState?.publicOrigin && <p className="lr-launcher-public-address">
               <span>{t("client.launch.publicAddress")}</span>{" "}
               <a href={serverState.publicOrigin} target="_blank" rel="noopener noreferrer">{serverState.publicOrigin}</a>
