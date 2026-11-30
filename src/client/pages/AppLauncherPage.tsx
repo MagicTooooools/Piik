@@ -133,13 +133,18 @@ export function AppLauncherPage() {
     const params = new URLSearchParams(window.location.search);
     const openOwned = params.has("enter");
     let enterOnReady = openOwned || params.get("start") === "1";
-    const readState = () => {
+    // A published address can end with nobody at this page, so it is read again, less often than a
+    // start. Such a read only watches: it is taken when it finds another address than the one shown.
+    const watchEvery = 5_000;
+    let watched: string | undefined;
+    const readState = (watching?: string) => {
       if (stateRead.current && !stateRead.current.signal.aborted) return;
       clearTimeout(timer);
       if (pendingStateChanges.current) {
         timer = setTimeout(readState, 750);
         return;
       }
+      watched = watching;
       const read = stateRead.current = new AbortController();
       void fetch("/api/client-launcher", { cache: "no-store", signal: read.signal })
       .then(async (response) => {
@@ -148,6 +153,13 @@ export function AppLauncherPage() {
       })
       .then((state) => {
         if (read.signal.aborted) return;
+        const address = JSON.stringify(state.invitation ?? null);
+        const readAgain = () => {
+          // A site that is starting and an address that is on its way are both read again soon.
+          if (state.starting || state.invitation?.state === "acquiring") timer = setTimeout(() => void readState(), 750);
+          else if (state.invitation?.state === "published") timer = setTimeout(() => void readState(address), watchEvery);
+        };
+        if (watched === address) return readAgain();
         if (!restoredSettings) {
           openForm(state);
           restoredSettings = true;
@@ -163,8 +175,7 @@ export function AppLauncherPage() {
           enterOnReady = false;
           if (state.target) void enterOwnedSite(state.windowNavigation, state.controlPort);
         }
-        // A site that is starting and an address that is on its way are both read again soon.
-        if (state.starting || state.invitation?.state === "acquiring") timer = setTimeout(() => void readState(), 750);
+        readAgain();
       })
       .catch(() => {
         if (read.signal.aborted) return;
@@ -181,7 +192,8 @@ export function AppLauncherPage() {
       });
     };
     void readState();
-    const refresh = () => { void readState(); };
+    // A read asked for is taken whole, also when a watching read is the one under way.
+    const refresh = () => { watched = undefined; void readState(); };
     window.addEventListener("focus", refresh);
     return () => {
       stateRead.current?.abort();
@@ -278,12 +290,17 @@ export function AppLauncherPage() {
   // One press starts the site as it last started. The record is the App's, so the App builds that
   // start and this page names nothing. A start that fails returns to the form, where its reason
   // and every remedy are.
-  /** One of the two things a person can ask about a temporary address; the App's state says what came of it. */
+  /**
+   * One of the two things a person can ask about a temporary address. The App answers when the
+   * site has taken the request, so the state read next says what came of it. A request the App
+   * did not take fails here, and the address shown says so.
+   */
   async function askAddress(action: "check" | "replace"): Promise<void> {
     const finish = beginStateChange();
     try {
-      await fetch(`/api/client-launcher/address/${action}`, { method: "POST", signal: AbortSignal.timeout(20_000) });
-    } catch { /* The state read next says what the address is now. */ } finally {
+      const response = await launcherPost(`address/${action}`, {}, AbortSignal.timeout(20_000));
+      if (!response.ok) throw new Error("address_request_refused");
+    } finally {
       finish();
       setReload(value => value + 1);
     }

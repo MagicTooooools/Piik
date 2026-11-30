@@ -804,6 +804,7 @@ export const ja = {
   "client.launch.address.reason.timeout": "トンネルが 30 秒以内につながりませんでした。",
   "client.launch.address.reason.unavailable": "トンネルのプログラムを起動できませんでした。",
   "client.launch.address.reason.other": "トンネルを用意できませんでした。",
+  "client.launch.address.refused": "App はこの要求を受け付けませんでした。アドレスは元のままです。もう一度お試しください。",
   "client.launch.invalidPublicAddress": "パス、クエリ、フラグメントを含まない HTTPS サイトアドレスを入力してください。",
   "client.launch.automaticAddress": "自動",
   "client.launch.existingAddress": "既存のアドレス",

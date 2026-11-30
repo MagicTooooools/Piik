@@ -947,6 +947,7 @@ export const zh = {
   "client.launch.address.reason.timeout": "隧道 30 秒内没有连上。",
   "client.launch.address.reason.unavailable": "隧道程序无法启动。",
   "client.launch.address.reason.other": "隧道没有建立成功。",
+  "client.launch.address.refused": "App 没有接受这次请求，地址保持原样。请再试一次。",
   "client.launch.invalidPublicAddress": "请输入不含路径、查询或片段的 HTTPS 站点地址。",
   "client.launch.automaticAddress": "自动生成",
   "client.launch.existingAddress": "使用已有地址",

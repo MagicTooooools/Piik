@@ -949,6 +949,7 @@ export const en: Record<CopyKey, string> = {
   "client.launch.address.reason.timeout": "The tunnel did not connect within 30 seconds.",
   "client.launch.address.reason.unavailable": "The tunnel program could not be started.",
   "client.launch.address.reason.other": "The tunnel could not be set up.",
+  "client.launch.address.refused": "The App did not take the request, and the address is as it was. Try again.",
   "client.launch.invalidPublicAddress": "Enter an HTTPS site address without a path, query or fragment.",
   "client.launch.automaticAddress": "Automatic",
   "client.launch.existingAddress": "Existing address",

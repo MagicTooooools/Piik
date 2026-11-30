@@ -12,11 +12,12 @@ use tokio::{
     process::{Child, Command},
     sync::{oneshot, watch},
     task::JoinHandle,
-    time::timeout,
+    time::{timeout_at, Instant},
 };
 use url::Url;
 use uuid::Uuid;
 
+/// How long an acquisition may take, from starting the program to its name's first answer.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a name that has not answered yet is asked again.
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
@@ -132,7 +133,8 @@ pub struct Link {
     executable: PathBuf,
     local_origin: String,
     probe: Probe,
-    /// How long a new name is asked before it is published as not answering.
+    /// How long an acquisition may take. A name that has not answered by then is published as
+    /// not answering.
     patience: Duration,
     carrier: Carrier,
 }
@@ -210,18 +212,21 @@ impl Link {
             let stopped = |mut cancelled: watch::Receiver<bool>| async move {
                 let _ = cancelled.wait_for(|cancelled| *cancelled).await;
             };
-            let tunnel = start(&executable, &local_origin, stopped(cancelled.clone()))
+            // One time for the whole acquisition: the program's registration and its name's answer.
+            let deadline = Instant::now() + patience;
+            let mut tunnel = start(&executable, &local_origin, deadline, stopped(cancelled.clone()))
                 .await
                 .map_err(|failure| Ended { reason: failure.reason, status: failure.status })?;
             // A new name can take a moment to answer. It is asked before it is given out, and one
             // that still does not answer is given out as such: the failure may be this computer's.
+            let origin = tunnel.origin().to_owned();
             let asking = async {
-                let patient = tokio::time::Instant::now() + patience;
                 loop {
-                    if probe(tunnel.origin().to_owned()).await {
+                    // The time ends a question that is still out.
+                    if matches!(timeout_at(deadline, probe(origin.clone())).await, Ok(true)) {
                         return true;
                     }
-                    if tokio::time::Instant::now() + PROBE_INTERVAL > patient {
+                    if Instant::now() + PROBE_INTERVAL > deadline {
                         return false;
                     }
                     tokio::time::sleep(PROBE_INTERVAL).await;
@@ -230,6 +235,8 @@ impl Link {
             let outcome = tokio::select! {
                 biased;
                 _ = stopped(cancelled) => Err(Ended::of("tunnel-stopped")),
+                // A program that ended while its name was asked carries nothing to give out.
+                ended = tunnel.wait() => Err(ended),
                 reachable = asking => Ok(reachable),
             };
             match outcome {
@@ -260,11 +267,12 @@ impl Link {
     }
 }
 
-/// Cancellation covers acquisition. A returned tunnel is explicitly closed after
-/// the caller has drained its local service, preserving ordered App shutdown.
+/// Cancellation and the deadline cover registration. A returned tunnel is explicitly closed
+/// after the caller has drained its local service, preserving ordered App shutdown.
 pub async fn start(
     executable: &Path,
     local_origin: &str,
+    deadline: Instant,
     cancelled: impl Future<Output = ()>,
 ) -> std::result::Result<Tunnel, Failure> {
     let origin = Url::parse(local_origin).map_err(|error| Failure::new("tunnel-start", error))?;
@@ -380,10 +388,10 @@ pub async fn start(
     let acquired = tokio::select! {
         biased;
         _ = cancelled => Err(Failure::new("tunnel-stopped", "public tunnel startup cancelled")),
-        result = timeout(STARTUP_TIMEOUT, registered) => match result {
+        result = timeout_at(deadline, registered) => match result {
             Ok(Ok(origin)) => Ok(origin),
             Ok(Err(_)) => Err(Failure::new("tunnel-exited", "public tunnel exited before connecting")),
-            Err(_) => Err(Failure::new("tunnel-timeout", "public tunnel did not connect within 30 seconds")),
+            Err(_) => Err(Failure::new("tunnel-timeout", "public tunnel did not connect in time")),
         }
     };
     match acquired {
@@ -594,6 +602,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+    use tokio::time::timeout;
 
     const LOCAL: &str = "http://127.0.0.1:8790";
 
@@ -609,6 +618,16 @@ mod tests {
 
     async fn next(link: &mut Link) -> Address {
         timeout(Duration::from_secs(20), link.changed()).await.expect("the address changes")
+    }
+
+    fn link_with(program: PathBuf, probe: Probe, patience: Duration) -> Link {
+        Link {
+            executable: program,
+            local_origin: LOCAL.into(),
+            probe,
+            patience,
+            carrier: Carrier::Unavailable(Ended::of("tunnel-stopped")),
+        }
     }
 
     fn published(label: &str, reachable: bool) -> Address {
@@ -654,20 +673,38 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 3);
         link.close().await;
 
-        // It never answers from here. The carrier is kept and the address says what was found.
-        let (never, _) = probe(usize::MAX);
-        let mut link = Link {
-            executable: program,
-            local_origin: LOCAL.into(),
-            probe: never,
-            patience: Duration::ZERO,
-            carrier: Carrier::Unavailable(Ended::of("tunnel-stopped")),
-        };
+        // It never answers from here, and the question itself never returns. The one time of the
+        // acquisition ends it: the carrier is kept and the address says what was found.
+        let silent: Probe = Arc::new(|_| Box::pin(std::future::pending()));
+        let patience = Duration::from_secs(6);
+        let mut link = link_with(program, silent, patience);
+        let asked = Instant::now();
         assert_eq!(link.replace().await, Address::Acquiring);
         assert_eq!(next(&mut link).await, published("slow-name", false));
+        assert!(asked.elapsed() < patience + PROBE_INTERVAL, "one time for registration and the answer");
         // A later check that finds it answering is taken, and one about another name is not.
         assert_eq!(link.checked(&stand_in::origin("other-name"), true), published("slow-name", false));
         assert_eq!(link.checked(&stand_in::origin("slow-name"), true), published("slow-name", true));
+        link.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ends_while_its_name_is_asked_gives_out_no_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = stand_in::create(directory.path(), "short-lived");
+        let (never, asked) = probe(usize::MAX);
+        let mut link = link_with(program, never, STARTUP_TIMEOUT);
+        assert_eq!(link.replace().await, Address::Acquiring);
+        // Registered, and its name being asked.
+        timeout(Duration::from_secs(20), async {
+            while asked.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the name is asked");
+        stand_in::end(directory.path());
+        assert_eq!(next(&mut link).await, Address::Unavailable(Ended { reason: "tunnel-exited", status: Some(3) }));
         link.close().await;
     }
 

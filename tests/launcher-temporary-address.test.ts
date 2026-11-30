@@ -65,3 +65,26 @@ test("checking asks at once, and replacing a working address asks only after it 
     await act(() => dom.root.unmount());
   }
 });
+
+test("a request the App did not take is said beside the address, until the next request", async () => {
+  setCopy({ lang: "en" });
+  const dom = mountReactDOM();
+  const onCheck = vi.fn<() => Promise<void>>().mockRejectedValueOnce(new Error("address_request_refused")).mockResolvedValue();
+  const check = () => Array.from(dom.container.getElementsByTagName("button"))
+    .find(candidate => candidate.textContent === t("en", "client.launch.address.check"))!;
+  const refused = t("en", "client.launch.address.refused");
+  try {
+    await act(async () => dom.root.render(createElement(LauncherTemporaryAddress, {
+      address: { state: "published", origin, reachable: true }, onCheck, onReplace: async () => {},
+    })));
+    expect(dom.container.textContent).not.toContain(refused);
+    await act(async () => dom.dispatch("click", check()));
+    expect(dom.container.textContent).toContain(refused);
+    // The address is still the address, with what was last found about it.
+    expect(dom.container.textContent).toContain(t("en", "client.launch.address.reachable"));
+    await act(async () => dom.dispatch("click", check()));
+    expect(dom.container.textContent).not.toContain(refused);
+  } finally {
+    await act(() => dom.root.unmount());
+  }
+});

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{future::pending, net::Ipv4Addr, num::NonZeroU16, sync::Arc};
 use tokio::{
     net::{TcpListener, UdpSocket},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -82,11 +82,13 @@ enum AddressRequest {
     /// What asking an address by its public name found.
     Checked { origin: String, reachable: bool },
 }
+/// A request, and where the site says that it has taken it.
+type Asked = (AddressRequest, oneshot::Sender<()>);
 
 pub(super) struct Launch {
     progress: watch::Receiver<Progress>,
     stop: watch::Sender<bool>,
-    address_requests: mpsc::Sender<AddressRequest>,
+    address_requests: mpsc::Sender<Asked>,
     /// The carrier's state, for a site published at a temporary address. The address itself is
     /// the site's, and is read there.
     address: watch::Receiver<Option<tunnel::Address>>,
@@ -238,17 +240,24 @@ fn no_temporary_address() -> (StatusCode, Json<Value>) {
     (StatusCode::CONFLICT, Json(json!({"detail":"No site with a temporary public address is running"})))
 }
 
+/// Hands the running site a request and answers when the site has taken it, so the state read
+/// next is the state after it. A site that ended meanwhile has taken nothing.
+async fn ask(
+    requests: mpsc::Sender<Asked>,
+    request: AddressRequest,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let (taken, done) = oneshot::channel();
+    requests.send((request, taken)).await.map_err(|_| no_temporary_address())?;
+    done.await.map_err(|_| no_temporary_address())
+}
+
 /// The person asks the running site for another public address. Its present one, if any, ends,
 /// and with it the links and the visits that used it.
 async fn replace_address(State(app): State<Arc<App>>) -> ApiResult {
-    let launch = app.launch.lock().await;
-    let Some(launch) = launch.as_ref().filter(|launch| launch.address.borrow().is_some()) else {
-        return Err(no_temporary_address());
-    };
-    // A request that is already waiting is this request.
-    if matches!(launch.address_requests.try_send(AddressRequest::Replace), Err(mpsc::error::TrySendError::Closed(_))) {
-        return Err(no_temporary_address());
-    }
+    let requests = app.launch.lock().await.as_ref()
+        .filter(|launch| launch.address.borrow().is_some())
+        .map(|launch| launch.address_requests.clone());
+    ask(requests.ok_or_else(no_temporary_address)?, AddressRequest::Replace).await?;
     Ok(Json(json!({"asked":true})))
 }
 
@@ -263,7 +272,7 @@ async fn check_address(State(app): State<Arc<App>>) -> ApiResult {
         return Err((StatusCode::CONFLICT, Json(json!({"detail":"No public address to check"}))));
     };
     let reachable = probe(origin.clone()).await;
-    let _ = requests.try_send(AddressRequest::Checked { origin: origin.clone(), reachable });
+    ask(requests, AddressRequest::Checked { origin: origin.clone(), reachable }).await?;
     Ok(Json(json!({"origin":origin, "reachable":reachable})))
 }
 
@@ -430,7 +439,7 @@ async fn run(
     request: Request,
     mut stopped: watch::Receiver<bool>,
     (mut address_requests, address_state, probe): (
-        mpsc::Receiver<AddressRequest>,
+        mpsc::Receiver<Asked>,
         watch::Sender<Option<tunnel::Address>>,
         tunnel::Probe,
     ),
@@ -587,17 +596,23 @@ async fn run(
                     None => pending().await,
                 }
             } => publish(&app, &domain, console, &address_state, address).await,
-            Some(request) = address_requests.recv() => {
+            Some((request, taken)) = address_requests.recv() => {
                 if let Some(link) = link.as_mut() {
-                    let address = match request {
+                    match request {
                         AddressRequest::Replace => {
-                            // The old address is gone before its replacement is known.
+                            // The old address is gone before its replacement is known, and the
+                            // request is taken once that is said.
                             publish(&app, &domain, console, &address_state, tunnel::Address::Acquiring).await;
-                            link.replace().await
+                            let _ = taken.send(());
+                            let address = link.replace().await;
+                            publish(&app, &domain, console, &address_state, address).await;
                         }
-                        AddressRequest::Checked { origin, reachable } => link.checked(&origin, reachable),
-                    };
-                    publish(&app, &domain, console, &address_state, address).await;
+                        AddressRequest::Checked { origin, reachable } => {
+                            let address = link.checked(&origin, reachable);
+                            publish(&app, &domain, console, &address_state, address).await;
+                            let _ = taken.send(());
+                        }
+                    }
                 }
             }
             Some(request) = restores.recv() => {
@@ -790,18 +805,31 @@ mod tests {
                 }).await.unwrap_or_else(|_| panic!("the address never became {wanted}"));
             }
         };
-        // The launcher's requests go through the same list of routes the App serves.
-        let ask = |path: &'static str| {
+        // The launcher's requests go through the list of routes the App serves and the check the
+        // App puts in front of every one of them, as the launcher page sends them: from the App's
+        // own origin, as JSON.
+        let send = |path: &'static str, as_json: bool| {
             let app = app.clone();
             async move {
-                let request = axum::http::Request::post(format!("/api/client-launcher/address/{path}"))
-                    .body(axum::body::Body::empty()).unwrap();
-                let response = routes().with_state(app).oneshot(request).await.unwrap();
+                let control = format!("127.0.0.1:{}", app.port);
+                let mut request = axum::http::Request::post(format!("/api/client-launcher/address/{path}"))
+                    .header("Host", &control)
+                    .header("Origin", format!("http://{control}"));
+                if as_json {
+                    request = request.header("Content-Type", "application/json");
+                }
+                let response = routes()
+                    .layer(axum::middleware::from_fn_with_state(app.clone(), super::super::access))
+                    .with_state(app)
+                    .oneshot(request.body(axum::body::Body::from("{}")).unwrap())
+                    .await
+                    .unwrap();
                 let status = response.status();
                 let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-                (status, serde_json::from_slice::<Value>(&body).unwrap())
+                (status, serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null))
             }
         };
+        let ask = |path| send(path, true);
         let running = || async {
             let launch = app.launch.lock().await;
             let launch = launch.as_ref().unwrap();
@@ -856,7 +884,20 @@ mod tests {
         // The person asks again.
         assert_eq!(ask("replace").await.0, StatusCode::OK);
         becomes(published("second-address", true)).await;
-        assert!(running().await && domain.allows_origin(&stand_in::origin("second-address")));
+        let second = stand_in::origin("second-address");
+        assert!(running().await && domain.allows_origin(&second));
+
+        // A request that is not the launcher page's own is refused by the App and changes nothing.
+        assert_eq!(send("replace", false).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(described().await, published("second-address", true));
+
+        // Asked while the address works: the answer comes when the old address is gone, so what
+        // is read next is never the address that was replaced.
+        stand_in::next(programs.path(), "third-address");
+        assert_eq!(ask("replace").await.0, StatusCode::OK);
+        assert_ne!(described().await["origin"], second);
+        assert!(!domain.allows_origin(&second));
+        becomes(published("third-address", true)).await;
 
         app.launch.lock().await.take().unwrap().close().await;
         assert!(app.registry.lock().await.local.is_none());

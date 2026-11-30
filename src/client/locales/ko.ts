@@ -807,6 +807,7 @@ export const ko = {
   "client.launch.address.reason.timeout": "터널이 30초 안에 연결되지 않았어요.",
   "client.launch.address.reason.unavailable": "터널 프로그램을 시작할 수 없어요.",
   "client.launch.address.reason.other": "터널을 준비하지 못했어요.",
+  "client.launch.address.refused": "App이 이 요청을 받지 않았으며 주소는 그대로입니다. 다시 시도하세요.",
   "client.launch.invalidPublicAddress": "경로, 쿼리, 프래그먼트가 없는 HTTPS 사이트 주소를 입력하세요.",
   "client.launch.automaticAddress": "자동",
   "client.launch.existingAddress": "기존 주소",

@@ -56,10 +56,14 @@ export function LauncherTemporaryAddress({ address, onCheck, onReplace }: {
   const [replacing, setReplacing] = useState(false);
   const confirmId = useId();
   const clipboard = useClipboardResult(address.state === "published" ? address.origin : "");
+  const [refused, setRefused] = useState(false);
   const run = (action: "check" | "replace", task: () => Promise<void>) => {
     setBusy(action);
-    void task().finally(() => setBusy(undefined));
+    setRefused(false);
+    void task().catch(() => setRefused(true)).finally(() => setBusy(undefined));
   };
+  // The App did not take the last request: nothing about the address changed because of it.
+  const refusal = refused && <p role="alert"><Glyph name="alert" size={16} /><span>{t("client.launch.address.refused")}</span></p>;
   if (address.state === "acquiring") {
     return <div className="lr-launcher-address"><LoadingStatus label="client.launch.address.acquiring" /></div>;
   }
@@ -71,6 +75,7 @@ export function LauncherTemporaryAddress({ address, onCheck, onReplace }: {
         <Btn icon="refresh" size="dense" title="client.launch.address.acquire" cap="client.launch.address.acquire"
           busy={busy === "replace"} disabled={!!busy} onClick={() => run("replace", onReplace)} />
       </div>
+      {refusal}
     </div>;
   }
   const copyLabel = clipboard.status === "copied" ? "common.copied" : clipboard.status === "failed" ? "common.copyFailed" : "common.copy";
@@ -93,6 +98,7 @@ export function LauncherTemporaryAddress({ address, onCheck, onReplace }: {
       <Btn icon="link" size="dense" tone="danger" title="client.launch.address.confirmReplace" cap="client.launch.address.confirmReplace"
         busy={busy === "replace"} disabled={!!busy} onClick={() => run("replace", onReplace)} />
     </div>}
+    {refusal}
   </div>;
 }
 

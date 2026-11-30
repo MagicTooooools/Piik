@@ -804,6 +804,7 @@ export const zhHant = {
   "client.launch.address.reason.timeout": "通道在 30 秒內沒有連上。",
   "client.launch.address.reason.unavailable": "通道程式無法啟動。",
   "client.launch.address.reason.other": "通道沒有建立成功。",
+  "client.launch.address.refused": "App 沒有接受這次請求，位址維持原樣。請再試一次。",
   "client.launch.invalidPublicAddress": "請輸入不含路徑、查詢參數或片段識別碼的 HTTPS 站點網址。",
   "client.launch.automaticAddress": "自動產生",
   "client.launch.existingAddress": "使用現有網址",
