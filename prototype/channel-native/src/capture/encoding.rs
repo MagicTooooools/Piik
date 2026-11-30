@@ -5,6 +5,7 @@ use anyhow::{anyhow, ensure, Result};
 use std::{
     collections::VecDeque,
     future::Future,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Mutex},
     thread,
 };
@@ -180,7 +181,9 @@ impl Encoding {
         let shared = Arc::new(Shared::new(name));
         let worker = shared.clone();
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
-            let result = run(&worker);
+            // A worker that unwinds ends its encoding as one that fails does.
+            let result = catch_unwind(AssertUnwindSafe(|| run(&worker)))
+                .unwrap_or_else(|_| Err(anyhow!("encoding worker panicked")));
             worker.finish(&result);
             result
         })?;
@@ -455,5 +458,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(end.err().unwrap().to_string(), "no encoder");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_that_panics_ends_its_encoding() {
+        let mut encoding = Encoding::spawn("test-encoding", |_| panic!("codec")).unwrap();
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), encoding.recv())
+            .await
+            .expect("the reader is told");
+        assert_eq!(
+            end.unwrap().err().unwrap().to_string(),
+            "encoding worker panicked"
+        );
     }
 }
