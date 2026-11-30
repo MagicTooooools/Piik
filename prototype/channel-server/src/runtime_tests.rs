@@ -1490,7 +1490,7 @@ async fn invitation_origin_is_only_a_second_exact_http_entry() {
         .unwrap();
         let welcome: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(welcome["type"], "welcome");
-        assert_eq!(welcome["invitationOrigin"], invitation);
+        assert_eq!(welcome["state"]["invitationOrigin"], invitation);
         assert_eq!(welcome["state"]["channel"]["id"], identity.to_string());
         assert_eq!(
             welcome["state"]["sessions"].as_array().unwrap().len(),

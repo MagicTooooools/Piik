@@ -2051,7 +2051,7 @@ async fn app_launch_retries_owns_one_domain_and_preserves_its_origin() {
         );
         let welcome: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(welcome["type"], "welcome");
-        assert_eq!(welcome["invitationOrigin"], invitation);
+        assert_eq!(welcome["state"]["invitationOrigin"], invitation);
         let stun_url = welcome["state"]["iceServers"][0]["urls"][0]
             .as_str()
             .unwrap();
@@ -2469,7 +2469,7 @@ async fn app_external_origin_is_exact_and_owned_startup_restores_it() {
             serde_json::from_str(&viewer.next().await.unwrap().unwrap().into_text().unwrap())
                 .unwrap();
         assert_eq!(welcome["type"], "welcome");
-        assert_eq!(welcome["invitationOrigin"], public);
+        assert_eq!(welcome["state"]["invitationOrigin"], public);
         if let Some(previous) = &identity {
             assert_eq!(&welcome["state"]["channel"]["id"], previous);
         } else {

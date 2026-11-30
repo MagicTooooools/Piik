@@ -211,11 +211,13 @@ pub(super) async fn describe(app: &App, state: &mut Value) -> anyhow::Result<()>
 
 /// The person asks the running site for another public address. Its present one, if any, ends.
 pub(super) async fn replace_address(State(app): State<Arc<App>>) -> ApiResult {
-    let asked = app.launch.lock().await.as_ref().is_some_and(|launch| {
-        matches!(*launch.progress.borrow(), Progress::Ready(_)) && launch.replace_address.try_send(()).is_ok()
-    });
     let linked = app.registry.lock().await.local.as_ref().is_some_and(|local| matches!(local.mode, Mode::Link));
-    if !asked || !linked {
+    // A request that is already waiting is this request.
+    let asked = linked && app.launch.lock().await.as_ref().is_some_and(|launch| {
+        matches!(*launch.progress.borrow(), Progress::Ready(_))
+            && !matches!(launch.replace_address.try_send(()), Err(mpsc::error::TrySendError::Closed(())))
+    });
+    if !asked {
         return Err((StatusCode::CONFLICT, Json(json!({"detail":"No site with a temporary public address is running"}))));
     }
     Ok(Json(json!({"asked":true})))
