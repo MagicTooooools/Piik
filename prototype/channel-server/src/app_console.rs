@@ -84,6 +84,29 @@ impl Console {
         }
     }
 
+    /// A site that stays up says in its terminal when its public address goes or changes.
+    pub fn invitation(&self, address: &super::tunnel::Address) {
+        use super::tunnel::Address;
+        match address {
+            Address::Published(origin) => {
+                eprintln!("\n {}", self.paint(32, &self.text("New public address", "新的公网地址")));
+                eprintln!(" {origin}");
+            }
+            Address::Acquiring => eprintln!(
+                "\n {}",
+                self.paint(34, &self.text("Public address lost. Getting another...", "公网地址已失效，正在获取新地址…"))
+            ),
+            Address::Unavailable(_) => eprintln!(
+                "\n {}\n {}",
+                self.paint(31, &self.text("No public address", "暂无公网地址")),
+                self.text(
+                    "The site is still running here. Ask for a new address in the App launcher.",
+                    "站点仍在本机运行。请在 App 启动页重新获取地址。",
+                )
+            ),
+        }
+    }
+
     pub fn failed(&self, port: u16) {
         eprintln!(
             "\n {}\n {}",

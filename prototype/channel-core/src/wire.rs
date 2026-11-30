@@ -1147,6 +1147,11 @@ pub struct Snapshot {
     pub subscriptions: Vec<Uuid>,
     pub pairs: Vec<PairInfo>,
     pub ice_servers: Vec<Value>,
+    /// Where a person outside this site is invited to. Whoever runs the site adds it to what the
+    /// Core made. Absent while the site has no such address, which a reader must not replace
+    /// with its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation_origin: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -1273,8 +1278,6 @@ pub enum Event {
         session_id: Uuid,
         connection_id: Uuid,
         state: Snapshot,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        invitation_origin: Option<String>,
     },
     State {
         state: Snapshot,
@@ -1288,8 +1291,6 @@ pub enum Event {
         session_id: Uuid,
         connection_id: Uuid,
         state: ConversationSnapshot,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        invitation_origin: Option<String>,
     },
     #[serde(rename(serialize = "state"), skip_deserializing)]
     ConversationState {

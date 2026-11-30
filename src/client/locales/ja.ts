@@ -143,6 +143,7 @@ export const ja = {
   "invite.room.passwordRequired": "パスワードが必要なリンク",
   "invite.room.passwordLinkNote": "このリンクに招待キーは含まれません。新しいユーザーにはルームのパスワードが必要です。すでにアクセス権があればそのまま入室できます。",
   "invite.room.askOwner": "ルームの所有者にパスワード不要の招待を依頼してください。",
+  "invite.room.noAddress": "このサイトには今、公開アドレスがないため、共有できるリンクがありません。App で新しいアドレスを取得すると、ここにリンクが表示されます。",
   "invite.room.unavailable": "ルームに接続できません。接続が戻ると招待を読み込めます。",
   "invite.room.loading": "招待を読み込み中…",
   "invite.room.failed": "招待を読み込めませんでした。再試行してください。",

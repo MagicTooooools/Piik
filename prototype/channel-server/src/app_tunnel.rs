@@ -1,4 +1,5 @@
 //! A Quick Tunnel is one owned cloudflared child; cloudflared owns reconnection.
+//! A site's public address is a [`Link`]: the site outlives the child that carries it.
 use anyhow::{bail, Context, Result};
 use std::{
     future::Future,
@@ -65,6 +66,136 @@ impl Tunnel {
             let _ = stop.send(());
         }
         self.wait().await
+    }
+}
+
+/// What a site started with a public link has for an address at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Address {
+    Acquiring,
+    Published(String),
+    /// None, and none on its way: why the last carrier ended or could not start.
+    Unavailable(&'static str),
+}
+impl Address {
+    pub fn origin(&self) -> Option<&str> {
+        match self {
+            Self::Published(origin) => Some(origin),
+            _ => None,
+        }
+    }
+}
+
+enum Carrier {
+    Acquiring {
+        // Dropping it cancels the acquisition, which closes its child.
+        _cancel: oneshot::Sender<()>,
+        task: JoinHandle<std::result::Result<Tunnel, Failure>>,
+    },
+    Published(Tunnel),
+    Unavailable(&'static str),
+}
+
+/// The temporary public address of one local site. A carrier that ends is replaced once without
+/// being asked. A second loss leaves the site without an address until its person asks for one,
+/// so an address that keeps failing is not rotated without end.
+pub struct Link {
+    executable: PathBuf,
+    local_origin: String,
+    carrier: Carrier,
+    spare: bool,
+}
+
+impl Link {
+    /// The first carrier is the caller's: a site asked for with a link does not start without one.
+    pub fn published(executable: PathBuf, local_origin: String, tunnel: Tunnel) -> Self {
+        Self {
+            executable,
+            local_origin,
+            carrier: Carrier::Published(tunnel),
+            spare: true,
+        }
+    }
+
+    pub fn address(&self) -> Address {
+        match &self.carrier {
+            Carrier::Acquiring { .. } => Address::Acquiring,
+            Carrier::Published(tunnel) => Address::Published(tunnel.origin().to_owned()),
+            Carrier::Unavailable(reason) => Address::Unavailable(reason),
+        }
+    }
+
+    /// Resolves with the new address when it changes: the carrier ended, or an acquisition
+    /// finished either way. Never resolves while there is no carrier and none is being acquired.
+    pub async fn changed(&mut self) -> Address {
+        let next = match &mut self.carrier {
+            Carrier::Unavailable(_) => std::future::pending().await,
+            Carrier::Published(tunnel) => {
+                // The child's status and nothing it wrote.
+                let ended = match tunnel.wait().await {
+                    Ok(()) => "closed".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                log::warn!(target: "piik.app", "public tunnel ended: {ended}");
+                None
+            }
+            Carrier::Acquiring { task, .. } => Some(match task.await {
+                Ok(Ok(tunnel)) => Carrier::Published(tunnel),
+                Ok(Err(failure)) => {
+                    log::warn!(target: "piik.app", "public tunnel not acquired: {}", failure.reason);
+                    Carrier::Unavailable(failure.reason)
+                }
+                Err(_) => Carrier::Unavailable("tunnel-start"),
+            }),
+        };
+        match next {
+            Some(carrier) => self.carrier = carrier,
+            None if std::mem::take(&mut self.spare) => self.acquire(),
+            None => self.carrier = Carrier::Unavailable("tunnel-exited"),
+        }
+        self.address()
+    }
+
+    /// The person asks for another address. An acquisition already under way is the answer.
+    pub async fn replace(&mut self) -> Address {
+        if !matches!(self.carrier, Carrier::Acquiring { .. }) {
+            self.retire().await;
+            self.spare = true;
+            self.acquire();
+        }
+        self.address()
+    }
+
+    pub async fn close(mut self) {
+        self.retire().await;
+    }
+
+    fn acquire(&mut self) {
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        let (executable, local_origin) = (self.executable.clone(), self.local_origin.clone());
+        let task = tokio::spawn(async move {
+            start(&executable, &local_origin, async {
+                let _ = cancelled.await;
+            })
+            .await
+        });
+        self.carrier = Carrier::Acquiring { _cancel: cancel, task };
+    }
+
+    async fn retire(&mut self) {
+        let tunnel = match std::mem::replace(&mut self.carrier, Carrier::Unavailable("tunnel-stopped")) {
+            Carrier::Published(tunnel) => Some(tunnel),
+            Carrier::Acquiring { _cancel, task } => {
+                drop(_cancel);
+                task.await.ok().and_then(std::result::Result::ok)
+            }
+            Carrier::Unavailable(_) => None,
+        };
+        if let Some(tunnel) = tunnel {
+            if let Err(error) = tunnel.close().await {
+                eprintln!("App tunnel cleanup: {error}");
+            }
+        }
     }
 }
 
@@ -330,5 +461,119 @@ impl TemporaryConfig {
 impl Drop for TemporaryConfig {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A child that behaves as the tunnel program does toward its owner, and touches no network: it
+/// prints the address it finds in a file and a registered connection, then lives until told to end.
+#[cfg(test)]
+pub(super) mod stand_in {
+    use std::path::{Path, PathBuf};
+
+    #[cfg(windows)]
+    const NAME: &str = "tunnel.cmd";
+    #[cfg(windows)]
+    const SCRIPT: &str = "@echo off\r\n\
+        set /p origin=<\"%~dp0origin.txt\"\r\n\
+        echo {\"message\":\"%origin%\"}\r\n\
+        echo {\"message\":\"Registered tunnel connection\"}\r\n\
+        :wait\r\n\
+        if exist \"%~dp0end.txt\" goto end\r\n\
+        waitfor /t 1 piik-tunnel-stand-in >nul 2>nul\r\n\
+        goto wait\r\n\
+        :end\r\n\
+        del \"%~dp0end.txt\"\r\n\
+        exit /b 3\r\n";
+    #[cfg(not(windows))]
+    const NAME: &str = "tunnel.sh";
+    #[cfg(not(windows))]
+    const SCRIPT: &str = "#!/bin/sh\n\
+        dir=$(dirname \"$0\")\n\
+        printf '{\"message\":\"%s\"}\\n{\"message\":\"Registered tunnel connection\"}\\n' \"$(cat \"$dir/origin.txt\")\"\n\
+        while [ ! -e \"$dir/end.txt\" ]; do sleep 0.05; done\n\
+        rm \"$dir/end.txt\"\n\
+        exit 3\n";
+
+    /// The program, in a directory of its own, with the address its next start will print.
+    pub fn create(directory: &Path, label: &str) -> PathBuf {
+        let program = directory.join(NAME);
+        std::fs::write(&program, SCRIPT).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        next(directory, label);
+        program
+    }
+
+    pub fn origin(label: &str) -> String {
+        format!("https://{label}.trycloudflare.com")
+    }
+
+    /// The address the next start prints.
+    pub fn next(directory: &Path, label: &str) {
+        std::fs::write(directory.join("origin.txt"), origin(label)).unwrap();
+    }
+
+    /// The running child exits by itself, as a carrier that is lost does.
+    pub fn end(directory: &Path) {
+        std::fs::write(directory.join("end.txt"), "").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn next(link: &mut Link) -> Address {
+        timeout(Duration::from_secs(20), link.changed()).await.expect("the address changes")
+    }
+
+    #[tokio::test]
+    async fn a_lost_address_is_replaced_once_and_then_only_when_asked() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = stand_in::create(directory.path(), "first-address");
+        let local = "http://127.0.0.1:8790";
+        let tunnel = start(&program, local, std::future::pending()).await.unwrap();
+        assert_eq!(tunnel.origin(), stand_in::origin("first-address"));
+        let mut link = Link::published(program, local.into(), tunnel);
+
+        // Lost: another is acquired without being asked, and it is a different address.
+        stand_in::next(directory.path(), "second-address");
+        stand_in::end(directory.path());
+        assert_eq!(next(&mut link).await, Address::Acquiring);
+        assert_eq!(next(&mut link).await, Address::Published(stand_in::origin("second-address")));
+
+        // Lost again: nothing is acquired, and nothing changes until the person asks.
+        stand_in::next(directory.path(), "third-address");
+        stand_in::end(directory.path());
+        assert_eq!(next(&mut link).await, Address::Unavailable("tunnel-exited"));
+        assert!(timeout(Duration::from_millis(300), link.changed()).await.is_err());
+
+        // Asked: acquired, with a replacement in hand again for the next loss.
+        assert_eq!(link.replace().await, Address::Acquiring);
+        assert_eq!(link.replace().await, Address::Acquiring, "asking twice starts one acquisition");
+        assert_eq!(next(&mut link).await, Address::Published(stand_in::origin("third-address")));
+
+        // Asked while it works: the working carrier ends first, so two never run for one site.
+        stand_in::next(directory.path(), "fourth-address");
+        assert_eq!(link.replace().await, Address::Acquiring);
+        assert_eq!(next(&mut link).await, Address::Published(stand_in::origin("fourth-address")));
+        link.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_program_that_cannot_start_leaves_no_address_and_a_reason() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = stand_in::create(directory.path(), "only-address");
+        let local = "http://127.0.0.1:8790";
+        let tunnel = start(&program, local, std::future::pending()).await.unwrap();
+        // The program is gone by the time its replacement is wanted.
+        let mut link = Link::published(directory.path().join("missing"), local.into(), tunnel);
+        stand_in::end(directory.path());
+        assert_eq!(next(&mut link).await, Address::Acquiring);
+        assert_eq!(next(&mut link).await, Address::Unavailable("tunnel-unavailable"));
+        link.close().await;
     }
 }

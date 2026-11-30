@@ -143,6 +143,7 @@ export const zhHant = {
   "invite.room.passwordRequired": "需要密碼的連結",
   "invite.room.passwordLinkNote": "此連結不含邀請憑證。新使用者需要房間密碼；已獲准的使用者可直接進入。",
   "invite.room.askOwner": "請向房主索取免密碼邀請連結。",
+  "invite.room.noAddress": "站點目前沒有公開位址，暫時沒有可分享的連結。在 App 重新取得位址後，連結會顯示在這裡。",
   "invite.room.unavailable": "房間連線暫不可用，恢復後可讀取邀請。",
   "invite.room.loading": "正在讀取邀請…",
   "invite.room.failed": "未能讀取邀請，請重試。",
