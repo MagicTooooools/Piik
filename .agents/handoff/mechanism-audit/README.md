@@ -17,10 +17,12 @@ has **observed**, or work done **twice**.
 Every group with removals was then attacked by a second reader, who checked
 each claim on the code and gave each part one verdict: holds, holds with an
 amendment, or refuted with the trace. Dossiers are `M1.md` to `M6.md`, and
-attacks are `A1.md`, `A2.md`, `A4.md` and `A6.md`. The encoder group, `M3.md`,
-was not attacked: read its parts as proposals. The group on the room writer
-and history is summarised below, and its dossier is held because it touches
-room access.
+attacks are `A1.md`, `A2.md`, `A4.md`, `A5.md` and `A6.md`. The encoder
+group, `M3.md`, was not attacked: read its parts as proposals. `M5.md` and
+`A5.md`, on the room writer and history, were kept back at first because
+they touch room access. Nothing required that, and it kept one finding from
+the one who can fix it: `A5.md`, M5-02.3, on the spacing of password
+retries.
 
 ## Result
 
