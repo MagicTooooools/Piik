@@ -747,7 +747,8 @@ fn preparation_result(outcome: PreparationOutcome) -> Option<PreparationState> {
         PreparationOutcome::Succeeded => Some(PreparationState::Prepared),
         PreparationOutcome::Superseded => None,
         PreparationOutcome::Failed | PreparationOutcome::TimedOut | PreparationOutcome::PeerRefused
-        | PreparationOutcome::TaskFailed | PreparationOutcome::CommitFailed => Some(PreparationState::Unsuccessful),
+        | PreparationOutcome::TaskFailed | PreparationOutcome::CommitFailed | PreparationOutcome::NoCapacity
+            => Some(PreparationState::Unsuccessful),
     }
 }
 
@@ -2329,14 +2330,14 @@ impl Driver {
         let Some(pair) = self.pairs.get_mut(&id).filter(|pair| pair.pc.instance == pending.instance) else {
             return;
         };
-        if matches!(pending.outcome, PreparationOutcome::PeerRefused) {
+        if matches!(pending.outcome, PreparationOutcome::PeerRefused | PreparationOutcome::NoCapacity) {
             pair.preparation_result = preparation_result(pending.outcome);
             return;
         }
         pending.outcome = match result {
             Err(_) => PreparationOutcome::TaskFailed,
             Ok(Err(error)) if error.is::<tokio::time::error::Elapsed>() => PreparationOutcome::TimedOut,
-            Ok(Err(_)) => PreparationOutcome::Failed,
+            Ok(Err(_)) => pending.ended(PreparationOutcome::Failed),
             Ok(Ok(prepared)) => match pair.pc.adopt(prepared).await {
                 Ok(true) => PreparationOutcome::Succeeded,
                 Ok(false) => PreparationOutcome::Superseded,
