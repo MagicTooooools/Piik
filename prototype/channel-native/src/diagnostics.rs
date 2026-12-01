@@ -83,8 +83,6 @@ pub(crate) enum PreparationOutcome {
     PeerRefused,
     TaskFailed,
     CommitFailed,
-    /// Ended while it waited for its budget of sockets or searches.
-    NoCapacity,
 }
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
