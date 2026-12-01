@@ -1265,7 +1265,7 @@ async fn app_host_outlives_its_page_and_restores_rooms_only_after_real_admission
     let binding = domain.bound(&room).await;
     let opened: Value =
         serde_json::from_str(&page.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-    assert_eq!(opened["result"]["type"], "opened");
+    assert_eq!(opened["result"]["type"], "opened", "{opened}");
     let summary = &opened["result"]["room"];
     assert_eq!(summary["id"], room);
     assert_eq!(summary["creatorId"], json!(user));
@@ -2615,7 +2615,7 @@ async fn app_external_origin_is_exact_and_owned_startup_restores_it() {
                 )
                 .unwrap();
             let saved: Value = serde_json::from_str(&saved).unwrap();
-            assert_eq!(saved["value"]["publicOrigin"], public);
+            assert_eq!(saved["value"]["publicOrigin"], public, "{saved}");
             assert!(saved["value"].get("port").is_none());
         }
         stop.send(()).unwrap();
@@ -2755,7 +2755,7 @@ async fn app_relay_capacity_confirms_the_native_endpoint_without_changing_the_br
         .await
         .unwrap();
     let current = reply(&mut domain, &mut page).await;
-    assert_eq!(current["result"]["sessionId"], native.to_string());
+    assert_eq!(current["result"]["sessionId"], native.to_string(), "{current}");
     assert!(current["result"].get("roomId").is_none());
     assert!(current["result"]["relayOverride"].is_null());
     for capacity in [0, 3] {
