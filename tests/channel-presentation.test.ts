@@ -10,7 +10,7 @@ import { ChannelActivityIndicators } from "../src/client/channel/components/Chan
 import type { ChannelController } from "../src/client/channel/types";
 import { firstUnreadMessageId, messageDateFormats, roomActivityPeople, roomPeople, roomSessionViewing, receivingUdpPreparation, screenAudience, screenTitle, watchAudience } from "../src/client/channel/presentation";
 import { messageSchema, snapshotSchema, watchActivitySchema } from "../src/client/channel/protocol";
-import { say, t, type CopyKey } from "../src/client/ui/copy";
+import { say, setCopy, t, type CopyKey } from "../src/client/ui/copy";
 import { WatchPlayer } from "../src/client/channel/watch-playback";
 import { AppPageMedia, type WatchMedia } from "../src/client/channel/watch-media";
 
@@ -247,14 +247,16 @@ it("shows each person's room activity across endpoints and keeps chat presence i
     const ids = html.match(/<button[^>]*aria-label="Room"[^>]*aria-describedby="([^"]+)"/)?.[1];
     return (ids?.split(/\s+/) ?? []).map(id => html.match(new RegExp('id="' + id + '"[^>]*>([^<]+)<'))?.[1]);
   };
+  // The joined description is asserted with English punctuation, so render in English whatever the machine's language is.
+  setCopy({ lang: "en" });
   const voiceJoined = say("channel.joinVoice.voiceJoined");
-  expect(navigationDescriptions()).toEqual([`${voiceJoined}、${say("screen.sharedScreens")} 1`]);
+  expect(navigationDescriptions()).toEqual([`${voiceJoined}, ${say("screen.sharedScreens")} 1`]);
   state.subscriptions.push("screen");
   picture.audience.push({ sessionId: "self-helper", state: "active" });
   room.lastMessageSeq = 1;
   for (const [status, label] of [["preparing", "screen.connectingPicture"], ["active", "screen.pictureReceived"], ["failed", "screen.pictureFailed"]] as const) {
     picture.audience[0].state = status;
-    expect(navigationDescriptions()).toEqual([say("room.item.unread"), `${voiceJoined}、${say(label)}`]);
+    expect(navigationDescriptions()).toEqual([say("room.item.unread"), `${voiceJoined}, ${say(label)}`]);
     expect(render().includes("lr-spin")).toBe(status === "preparing");
   }
   room.lastMessageSeq = 0;
