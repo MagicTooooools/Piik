@@ -4,20 +4,21 @@ import { watchFormatSchema } from "../../shared/watch-format";
 export type { WatchFormat } from "../../shared/watch-format";
 import { videoSettingsSchema, type VideoSettings } from "../../shared/protocol";
 import {
-  CHANNEL_EVENT_BYTES, CONVERSATION_FRAME_BYTES,
-  IDENTITY_IMAGE_URL_BYTES, MAX_ATTACHMENT_NAME_CODE_POINTS, MAX_AUDIO_SEND_BITRATE, MAX_ID_BYTES, MAX_MESSAGE_CODE_POINTS,
-  MAX_NAME_UNITS, MAX_RELAY_CAPACITY, MAX_REPLY_TEXT_UNITS, MAX_SHORT_KEY_BYTES, MAX_SIGNAL_CANDIDATE_BYTES,
-  MAX_SIGNAL_SDP_BYTES, MAX_USER_NAME_UNITS, MAX_WATCH_RATE, MAX_WATCH_URL_BYTES, MIN_AUDIO_BITRATE, PROFILE_PAGE_SIZE,
+  CHANNEL_EVENT_BYTES, CONVERSATION_FRAME_BYTES, MAX_AUDIO_SEND_BITRATE, MAX_SHORT_KEY_BYTES,
+  MAX_WATCH_RATE, MAX_WATCH_URL_BYTES, MIN_AUDIO_BITRATE,
 } from "../../shared/core-limits";
 
 // This is the experimental channel wire boundary; production room contracts stay separate.
+//
+// What this page reads from another party is checked for its types, its required members and
+// what the page itself cannot use. A length or a count that the owner of a fact sets is checked
+// by that owner when the fact is written, and is not repeated here: a released reader's bound
+// cannot be lifted within its major, and one member over a limit would cost the whole state.
+// What bounds the bytes this page buffers is the event's size, in ChannelEventDecoder.
 const utf8 = new TextEncoder();
-const maxCodePoints = (limit: number) => (value: string) => Array.from(value).length <= limit;
-const maxUtf8Bytes = (limit: number) => (value: string) => utf8.encode(value).byteLength <= limit;
-export const id = z.string().min(1).refine(value => value.length <= MAX_ID_BYTES
-  && !/\p{Surrogate}/u.test(value) && utf8.encode(value).byteLength <= MAX_ID_BYTES, "Invalid wire ID");
-const identityNameSchema = z.string().refine(name => name.length <= MAX_NAME_UNITS, `Name exceeds ${MAX_NAME_UNITS} UTF-16 units`);
-export const identityImageSchema = z.string().max(IDENTITY_IMAGE_URL_BYTES)
+export const id = z.string().min(1).refine(value => !/\p{Surrogate}/u.test(value), "Invalid wire ID");
+const identityNameSchema = z.string();
+export const identityImageSchema = z.string()
   .regex(/^data:image\/(?:png|webp);base64,(?=[A-Za-z0-9+/])(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/);
 const shortWireKey = z.string().regex(new RegExp(`^[A-Za-z0-9_-]{1,${MAX_SHORT_KEY_BYTES}}$`));
 export const roomIconSchema = shortWireKey;
@@ -30,9 +31,9 @@ export const roomInvitationSchema = z.discriminatedUnion("state", [
   z.object({ state: z.literal("missing") }),
   z.object({ state: z.literal("available"), key: id }),
 ]);
-export const userSummarySchema = z.object({ id, name: z.string().max(MAX_USER_NAME_UNITS), version: z.string().regex(/^[a-f0-9]{64}$/) });
+export const userSummarySchema = z.object({ id, name: z.string(), version: z.string().regex(/^[a-f0-9]{64}$/) });
 export const userSchema = userSummarySchema.extend({ avatar: identityImageSchema.nullable() });
-export const profilePageSchema = z.object({ profiles: z.array(userSchema).max(PROFILE_PAGE_SIZE), total: z.number().int().nonnegative(), nextCursor: id.nullable() });
+export const profilePageSchema = z.object({ profiles: z.array(userSchema), total: z.number().int().nonnegative(), nextCursor: id.nullable() });
 export type ProfilePage = z.infer<typeof profilePageSchema>;
 /** What an authority lets this viewer ask for: a room's writer for the first three, the site for the rest. */
 export type Permission = "read" | "manage" | "moderate" | "remove" | "create_room" | "manage_site";
@@ -45,8 +46,8 @@ export const roomSchema = z.object({
   id, name: identityNameSchema, icon: roomIconSchema, picture: identityImageSchema.optional(), creatorId: id, access: z.enum(["public", "private"]),
   hidden: z.boolean(), hasPassword: z.boolean(), can: permissionsSchema,
   voiceBitrate: z.number().int().min(MIN_AUDIO_BITRATE).max(MAX_AUDIO_SEND_BITRATE),
-  relayCapacity: z.number().int().min(1).max(MAX_RELAY_CAPACITY),
-  relayOverride: z.number().int().min(0).max(MAX_RELAY_CAPACITY).nullable().default(null),
+  relayCapacity: z.number().int().min(1),
+  relayOverride: z.number().int().min(0).nullable().default(null),
   members: z.array(id).optional(),
   participantSessionIds: z.array(id),
   fileActivity: z.array(z.object({ sessionId: id, sending: z.boolean(), receiving: z.boolean() })),
@@ -70,7 +71,7 @@ const publicationBaseSchema = z.object({
   audience: z.array(z.object({ sessionId: id, state: shortWireKey, helperSessionId: id.optional() })),
 });
 export const publicationSchema = z.discriminatedUnion("kind", [
-  publicationBaseSchema.extend({ kind: z.literal("screen"), predecessor: viewSourceSchema.optional(), directLimit: z.number().int().min(1).max(MAX_RELAY_CAPACITY).optional(), videoSettings: videoSettingsSchema.optional(), source: screenSourceSchema, title: identityNameSchema.nullable() }),
+  publicationBaseSchema.extend({ kind: z.literal("screen"), predecessor: viewSourceSchema.optional(), directLimit: z.number().int().min(1).optional(), videoSettings: videoSettingsSchema.optional(), source: screenSourceSchema, title: identityNameSchema.nullable() }),
   publicationBaseSchema.extend({ kind: z.literal("voice"), directLimit: z.never().optional(), videoSettings: z.never().optional(), source: z.never().optional(), title: z.never().optional(), audience: z.array(z.never()).max(0) }),
 ]);
 // RFC 6838 section 4.2 type/subtype names. Inline renditions have their own decoder contract.
@@ -80,7 +81,7 @@ export function canPreviewImage(mediaType: string): boolean {
   return rasterMediaTypeSchema.options.some(type => type === mediaType.toLowerCase());
 }
 export const attachmentSchema = z.object({
-  id, name: z.string().min(1).refine(maxCodePoints(MAX_ATTACHMENT_NAME_CODE_POINTS), `Attachment name exceeds ${MAX_ATTACHMENT_NAME_CODE_POINTS} code points`), size: z.number().int().nonnegative().safe(),
+  id, name: z.string().min(1), size: z.number().int().nonnegative().safe(),
   mediaType: attachmentMediaTypeSchema,
   sha256: z.string().regex(/^[a-fA-F0-9]{64}$/),
 });
@@ -94,11 +95,11 @@ export const inlineImageSchema = z.object({ data: z.string(), mediaType: rasterM
   original: z.boolean(), width: z.number().int().positive(), height: z.number().int().positive() });
 export type ImageRendition = z.infer<typeof inlineImageSchema>;
 export const messageSchema = z.object({
-  id, userId: id, text: z.string().refine(maxCodePoints(MAX_MESSAGE_CODE_POINTS), "Message exceeds the code point limit"), time: z.number(), seq: z.number().int().positive(), attachments: z.array(attachmentSchema),
-  archivedAuthorName: z.string().max(MAX_USER_NAME_UNITS).optional(),
+  id, userId: id, text: z.string(), time: z.number(), seq: z.number().int().positive(), attachments: z.array(attachmentSchema),
+  archivedAuthorName: z.string().optional(),
   mentions: z.array(mentionSchema).optional(),
   editedAt: z.number().int().nonnegative().safe().optional(),
-  reply: z.union([z.object({ seq: z.number().int().positive(), userId: id, archivedAuthorName: z.string().max(MAX_USER_NAME_UNITS).optional(), text: z.string().max(MAX_REPLY_TEXT_UNITS).optional(), notify: z.boolean(), editedAt: z.number().int().nonnegative().safe().optional() }), z.object({ seq: z.number().int().positive(), notify: z.literal(false),
+  reply: z.union([z.object({ seq: z.number().int().positive(), userId: id, archivedAuthorName: z.string().optional(), text: z.string().optional(), notify: z.boolean(), editedAt: z.number().int().nonnegative().safe().optional() }), z.object({ seq: z.number().int().positive(), notify: z.literal(false),
     userId: z.never().optional(), archivedAuthorName: z.never().optional(), text: z.never().optional(), editedAt: z.never().optional(),
   }).transform(({ seq, notify }) => ({ seq, notify }))]).optional(),
   inlineImages: z.record(id, inlineImageSchema).optional(),
@@ -106,11 +107,11 @@ export const messageSchema = z.object({
 export const watchPlaybackSchema = z.object({ timeline: z.enum(["media", "program"]), position: z.number().nonnegative().finite(), paused: z.boolean(), rate: z.number().positive().max(MAX_WATCH_RATE), anchorTime: z.number().int().nonnegative().safe() });
 export type WatchPlayback = z.infer<typeof watchPlaybackSchema>;
 export type WatchTimeline = WatchPlayback["timeline"];
-const watchURLSchema = z.string().url().max(MAX_WATCH_URL_BYTES).refine(value => {
+// A page opens only an absolute HTTP(S) address that carries no credentials, whoever names it.
+const watchURLSchema = z.string().url().refine(value => {
   try {
     const url = new URL(value);
-    return value.trim() === value && utf8.encode(value).byteLength <= MAX_WATCH_URL_BYTES
-      && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
+    return value.trim() === value && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
   } catch { return false; }
 });
 export const watchSourceSchema = z.discriminatedUnion("kind", [
@@ -118,6 +119,9 @@ export const watchSourceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("website"), url: watchURLSchema.optional(), mediaUrl: watchURLSchema.optional() }),
 ]);
 export type WatchSource = z.infer<typeof watchSourceSchema>;
+/** An address this page is about to share: the room's writer refuses a longer one, so say so before asking. */
+export const sharableWatchURL = (url: string) => utf8.encode(url).byteLength <= MAX_WATCH_URL_BYTES
+  && watchSourceSchema.safeParse({ kind: "media", url }).success;
 export const watchByteSourceSchema = z.object({ sessionId: z.uuid(), resourceId: z.uuid(), format: watchFormatSchema });
 export type WatchByteSource = z.infer<typeof watchByteSourceSchema>;
 export type WatchMode = "direct" | "peer";
@@ -156,8 +160,8 @@ export const signalSchema = z.object({
   udp: z.never().optional(),
   resync: z.boolean().optional(),
   exchangeId: z.string().uuid().optional(),
-  description: z.object({ type: z.enum(["offer", "answer"]), sdp: z.string().refine(maxUtf8Bytes(MAX_SIGNAL_SDP_BYTES), "SDP exceeds the byte limit").optional() }).optional(),
-  candidate: z.object({ candidate: z.string().refine(maxUtf8Bytes(MAX_SIGNAL_CANDIDATE_BYTES), "ICE candidate exceeds the byte limit").optional(), sdpMid: z.string().nullable().optional(), sdpMLineIndex: z.number().nullable().optional(), usernameFragment: z.string().nullable().optional(), origin: shortWireKey.optional() })
+  description: z.object({ type: z.enum(["offer", "answer"]), sdp: z.string().optional() }).optional(),
+  candidate: z.object({ candidate: z.string().optional(), sdpMid: z.string().nullable().optional(), sdpMLineIndex: z.number().nullable().optional(), usernameFragment: z.string().nullable().optional(), origin: shortWireKey.optional() })
     .refine(value => value.origin === undefined || !!value.candidate?.trim() && !!value.usernameFragment?.trim())
     .transform(({ origin, ...candidate }) => {
       if (origin === undefined || origin === "linear")
