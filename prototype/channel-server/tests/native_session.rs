@@ -1022,6 +1022,20 @@ async fn app_diagnostics_are_local_always_recorded_and_survive_service_restart()
     }
 }
 
+/// The App's next reply to its page. A reply carries the request's id, and a status event does not.
+async fn page_reply(
+    page: &mut WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) -> Value {
+    loop {
+        let value: Value =
+            serde_json::from_str(&page.next().await.unwrap().unwrap().into_text().unwrap())
+                .unwrap();
+        if value.get("id").is_some() {
+            return value;
+        }
+    }
+}
+
 #[tokio::test]
 async fn app_host_outlives_its_page_and_restores_rooms_only_after_real_admission() {
     use piik_channel_core::{conversation::SessionSigner, wire::RoomAccess, RoomState};
@@ -1263,14 +1277,7 @@ async fn app_host_outlives_its_page_and_restores_rooms_only_after_real_admission
         .await
         .unwrap();
     let binding = domain.bound(&room).await;
-    let opened: Value = loop {
-        let value: Value =
-            serde_json::from_str(&page.next().await.unwrap().unwrap().into_text().unwrap())
-                .unwrap();
-        if value.get("id").is_some() {
-            break value;
-        }
-    };
+    let opened = page_reply(&mut page).await;
     assert_eq!(opened["result"]["type"], "opened", "{opened}");
     let summary = &opened["result"]["room"];
     assert_eq!(summary["id"], room);
@@ -1583,13 +1590,11 @@ async fn app_host_outlives_its_page_and_restores_rooms_only_after_real_admission
     page.send(Message::Text(hello(&credential).to_string().into()))
         .await
         .unwrap();
-    let _: Value =
-        serde_json::from_str(&page.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    page_reply(&mut page).await;
     page.send(Message::Text(open.to_string().into()))
         .await
         .unwrap();
-    let reopened: Value =
-        serde_json::from_str(&page.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let reopened = page_reply(&mut page).await;
     assert_eq!(reopened["result"], opened["result"]);
     assert!(HostedRoom::open(&path, &room, user).is_err());
     stop.send(()).unwrap();
