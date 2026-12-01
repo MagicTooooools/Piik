@@ -104,7 +104,8 @@ Native preparation attempt; the transport adapter owns those existing limits.
 Discovery admission uses each endpoint's physical connection budget. A pair
 eligible for coordinated UDP preparation also observes two pending preparation
 trials per endpoint. The same eligibility check grants preparation and accounts
-for these trials. Standby discovery remains serial. Each attempt
+for these trials. Standby attempts run beside each other: the ring gives an
+endpoint two neighbours in a scope, so that is what it dials at once. Each attempt
 keeps its own socket generations, deadline and recovery evidence in TransportBook.
 In-flight completions protect their confirmed prefixes
 together; withdrawing one use cannot remove another activity's path.

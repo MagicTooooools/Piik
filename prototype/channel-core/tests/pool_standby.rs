@@ -191,7 +191,7 @@ fn an_unconfirmed_lobby_attempt_is_released_when_signaling_disconnects() {
 }
 
 #[test]
-fn lobby_starts_a_bounded_probe_without_business_grants() {
+fn lobby_probes_each_newcomer_at_once_without_business_grants() {
     let mut net = RoomNetwork::new();
     let [a, b, c] = [(); 3].map(|_| Uuid::new_v4());
     let a_id = join(&mut net, a, "First");
@@ -203,8 +203,8 @@ fn lobby_starts_a_bounded_probe_without_business_grants() {
 
     let c_id = join(&mut net, c, "Third");
     assert!(
-        net.state(c).pairs.is_empty(),
-        "one optional probe is already in flight"
+        pair(&net, c, a_id).is_some() || pair(&net, c, b_id).is_some(),
+        "a newcomer is probed while another probe is in flight"
     );
     for socket in [a, b, c] {
         assert!(net.state(socket).channel.rooms.is_empty());
