@@ -11,6 +11,7 @@ timer: what forces it. Tree read: `32b69333`.
 | --- | --- |
 | `readers/D.md`, `E.md`, `G.md` | Three areas read under both questions, with a proposed removal for each part judged unneeded. |
 | `second/A.md` to `J.md` | A second, independent read of nine areas under the same two questions. It lists more numbers and proposes no removals. |
+| `freeze.md` | Every check a receiving or reading side applies to what another build sends or stored, at `b2bd11b6`, with what forces each. After the first public release a reader's bound keeps its contract, so this is the list to settle before it. |
 
 | Area | Mechanisms |
 | --- | --- |
