@@ -2,7 +2,7 @@
 
 The audit of 2026-12-01 listed 114 families of restrictions the project puts on itself. This table has
 each with the audit's verdict, the result of the attack on that verdict where one was made, and its state
-in the code at the merge of the primary line through `7d842f88`. A family is closed when it is fixed with
+in the code at the merge of the primary line through `b2bd11b6`. A family is closed when it is fixed with
 its commit named, or kept with the outside reason named where the limit lives. `untouched` means the
 restriction stands as the audit found it and nobody has ruled on it since. An untouched family is not a
 verdict that it must go: of forty verdicts that were attacked, twenty-three were refuted at least in part.
@@ -16,9 +16,9 @@ Places and values for each item are in the `facts-` files beside this one, read 
 | R003 | A stream's codec is bound for the life of its output | generalize | held | untouched |
 | R004 | A direct path is tried once and a failed pair is never retried | generalize | refuted | partly: the media-layer latch released (`e4873f33`); the transport-layer one stands |
 | R005 | Topology never improves once a working route exists | generalize | refuted | partly: as R004; the screen-only list and stage ladder stand |
-| R006 | File transfer is stop-and-wait, one 64 KiB range in flight | generalize | held | closed: a window of extents (`da41ef7c`); the per-peer refusal went in `026bf66b` |
+| R006 | File transfer is stop-and-wait, one 64 KiB range in flight | generalize | held | closed: a window of extents (`da41ef7c`); the per-peer refusal went in `026bf66b`. `b3e15ffa` then removed the bound on one read's length, which is open in the mailbox |
 | R007 | H.264 Level 5.2 budget caps every capture, whatever the codec | generalize | refuted | partly: the level table and one duplicate check are gone; integer frame rate stands |
-| R008 | Site-wide connection attempts capped at four, two per endpoint, standby serial | generalize | refuted | partly: the site's four and serial standby are gone; two per endpoint stands |
+| R008 | Site-wide connection attempts capped at four, two per endpoint, standby serial | generalize | refuted | partly: the site's four and serial standby are gone; two per endpoint goes with G011 |
 | R009 | Encoder execution is fixed for one capture and locked in the interface | generalize | held | untouched |
 | R010 | Native Auto codec is decided once by a four-second startup proof | generalize | refuted | untouched |
 | R011 | Browser screen sending waits for a loopback H.264 probe | generalize | held | untouched |
@@ -27,7 +27,7 @@ Places and values for each item are in the `facts-` files beside this one, read 
 | R014 | Live DASH is refused for watching together | generalize | refuted | untouched |
 | R015 | Embedded PeerTube and YouTube accept only a short host list | generalize | refuted | untouched |
 | R016 | Enhanced noise suppression refused unless the context happens to be 48 kHz | generalize | held | closed: the context is created at the model's rate (`f3a2d672`) |
-| R017 | Hard-NAT random port preparation limited to two per process | generalize | refuted | untouched |
+| R017 | Hard-NAT random port preparation limited to two per process | generalize | refuted | partly: a preparation waits for its budget, a pool has no clock and its ending has one owner (`claude/preparation`, `6fd9ec0b`); the two budgets' numbers are not derived, and the run between difficult NATs is open |
 | R018 | Watch start refused when a CORS fetch probe cannot read the address | generalize | held | untouched |
 | R019 | Remote control is turned off by source change or mode toggle | generalize | held | untouched |
 | R020 | Predicted NAT candidates get one five-second window per pair | generalize | held | partly: the five-second window is gone; the cap of 16 stands |
@@ -53,7 +53,7 @@ Places and values for each item are in the `facts-` files beside this one, read 
 | R040 | Software encoding is offered narrowly by platform and trigger | generalize | held | untouched |
 | R041 | Native and App failures are swallowed or replaced by a default | generalize | not attacked | untouched |
 | R042 | A manual or unappliable codec preference refuses video instead of negotiating | generalize | not attacked | untouched |
-| R043 | A session publishes one screen, one watch and one external input | generalize | not attacked | decided by the owner: several shares for one person in a room; not built |
+| R043 | A session publishes one screen, one watch and one external input | generalize | not attacked | decided by the owner: several shares for one person in a room. The site's allowance for publications is gone (`3be77f5c`); one Watch for each owner still stands in the same validation; the page, Core and Native parts are not built |
 | R044 | Reactions are a closed list of sixteen names | generalize | not attacked | untouched |
 | R045 | Page failures are swallowed in catch-all handlers | generalize | not attacked | untouched |
 | R046 | DASH manifests are admitted only as a narrow subset | generalize | not attacked | untouched |
@@ -75,14 +75,14 @@ Places and values for each item are in the `facts-` files beside this one, read 
 | R062 | Stores, archives and local messages reject any unknown field | generalize | not attacked | untouched |
 | R063 | Local encoded frames above 4 MiB fail the encoder | generalize | not attacked | untouched |
 | R064 | History access limited to what is loaded and connected | generalize | not attacked | untouched |
-| R065 | Site startup and publication are fixed once or stop together | generalize | not attacked | untouched |
+| R065 | Site startup and publication are fixed once or stop together | generalize | not attacked | partly: a local room outlives its tunnel's exit since `60240463` (item 3); the rest stands |
 | R066 | Reactions limited to one per 800 ms, enforced twice | generalize | not attacked | untouched |
 | R067 | Receiver quality may not be reported live to the writer | generalize | not attacked | untouched |
 | R068 | One room export at a time, and a busy database fails it | generalize | not attacked | untouched |
 | R069 | Live HLS playlists over 64 KiB are refused | generalize | not attacked | closed: a playlist is read whole as one snapshot (`21799786`); what bounds its size is open in the mailbox |
 | R070 | Browser pooling needs a legacy API, two codecs and two fixed layers | keep | not attacked | untouched |
 | R071 | Browser relays must decode and re-encode | measure_first | not attacked | untouched |
-| R072 | Watch reader and page bounds refuse legitimate media | generalize | not attacked | partly: the Core's media-type limit is gone; nine other bounds stand |
+| R072 | Watch reader and page bounds refuse legitimate media | generalize | not attacked | partly: the Core's media-type limit and the page's count gates are gone (`129111f3`); the popup-view and message-size bounds stand, which a website outside the room reaches |
 | R073 | Controls disabled or closed by unrelated state | generalize | not attacked | untouched |
 | R074 | A client is tied to one room or one site at a time | generalize | not attacked | untouched |
 | R075 | Excluded-app audio ends all source audio when that app exits | keep | not attacked | untouched |
@@ -95,7 +95,7 @@ Places and values for each item are in the `facts-` files beside this one, read 
 | R082 | Chat content and overlay limits without a stated basis | generalize | not attacked | untouched |
 | R083 | One pair attempt is governed by three 20-second clocks | generalize | not attacked | closed: the three twenty-second cutoffs are gone (`9f6d05da`) |
 | R084 | NAT prediction budgets and scope fixed pending surveys | keep | not attacked | untouched |
-| R085 | App link requests use single slots and fixed deadlines | generalize | not attacked | partly: the source list's eight-second cutoff is gone (`80084291`); the single slots stand |
+| R085 | App link requests use single slots and fixed deadlines | generalize | not attacked | partly: the eight-second cutoffs and the hello's five seconds are gone (`80084291`, `75e34678`, `d3e206a4`, `6676dbf5`); the single slots stand |
 | R086 | Remote keyboard uses closed key-code tables | generalize | not attacked | untouched |
 | R087 | App website windows deny popups, userinfo links and all permissions | generalize | not attacked | untouched |
 | R088 | No cloud checks run on branches or pull requests | generalize | not attacked | untouched |
@@ -111,7 +111,7 @@ Places and values for each item are in the `facts-` files beside this one, read 
 | G008 | One screen publication per session per room | generalize | not attacked | untouched |
 | G009 | The nginx example caps request bodies at 1 MB, so restoring a backup through it fails | generalize | not attacked | untouched |
 | G010 | Android ships only arm64-v8a and x86_64 while declaring a TV launcher entry | generalize | not attacked | untouched |
-| G011 | Site-wide cap of 4 concurrent connection attempts and 2 per endpoint | generalize | not attacked | partly: the site's four is gone (`c508659b`); two per endpoint stands until Native waits for a permit |
+| G011 | Site-wide cap of 4 concurrent connection attempts and 2 per endpoint | generalize | not attacked | partly: the site's four is gone (`c508659b`); Native waits for its budget on `claude/preparation` (`6fd9ec0b`); the Core's two per endpoint goes when that is taken |
 | G012 | A stored room password hash must carry exactly the argon2 crate's default costs | generalize | not attacked | untouched |
 | G013 | The Browser room store refuses every older IndexedDB version, and its stated recovery cannot be done | generalize | not attacked | untouched |
 | G014 | Backup archives are readable only by the exact format version that wrote them | generalize | not attacked | untouched |
@@ -126,4 +126,4 @@ Places and values for each item are in the `facts-` files beside this one, read 
 | G023 | Forwarding counts are capped at 20 (MAX_RELAY_CAPACITY) | generalize | not attacked | untouched |
 | G024 | No restore of a deleted (not listed) room from its backup | generalize | not attacked | untouched |
 
-Counts: 9 closed, 2 ruled by the owner, 14 partly changed, 89 untouched, of 114.
+Counts: 9 closed, 2 ruled by the owner, 16 partly changed, 87 untouched, of 114.
