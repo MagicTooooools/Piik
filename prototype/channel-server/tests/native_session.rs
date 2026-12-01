@@ -1263,8 +1263,14 @@ async fn app_host_outlives_its_page_and_restores_rooms_only_after_real_admission
         .await
         .unwrap();
     let binding = domain.bound(&room).await;
-    let opened: Value =
-        serde_json::from_str(&page.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let opened: Value = loop {
+        let value: Value =
+            serde_json::from_str(&page.next().await.unwrap().unwrap().into_text().unwrap())
+                .unwrap();
+        if value.get("id").is_some() {
+            break value;
+        }
+    };
     assert_eq!(opened["result"]["type"], "opened", "{opened}");
     let summary = &opened["result"]["room"];
     assert_eq!(summary["id"], room);
@@ -2615,8 +2621,17 @@ async fn app_external_origin_is_exact_and_owned_startup_restores_it() {
                 )
                 .unwrap();
             let saved: Value = serde_json::from_str(&saved).unwrap();
-            assert_eq!(saved["value"]["publicOrigin"], public, "{saved}");
-            assert!(saved["value"].get("port").is_none());
+            assert_eq!(saved, json!({"kind":"owned"}));
+            let publication: String = db
+                .query_row(
+                    "SELECT value FROM app_setting WHERE key='publication'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let publication: Value = serde_json::from_str(&publication).unwrap();
+            assert_eq!(publication["publicOrigin"], public, "{publication}");
+            assert!(publication.get("port").is_none());
         }
         stop.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), service)
@@ -2649,7 +2664,10 @@ async fn app_relay_capacity_confirms_the_native_endpoint_without_changing_the_br
     ) -> Value {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop { tokio::select! {
-                message=page.next()=>return serde_json::from_str(&message.unwrap().unwrap().into_text().unwrap()).unwrap(),
+                message=page.next()=>{
+                    let value: Value = serde_json::from_str(&message.unwrap().unwrap().into_text().unwrap()).unwrap();
+                    if value.get("id").is_some() { return value; }
+                },
                 _=domain.step()=>{},
             }}
         }).await.expect("App responded through its admitted Native endpoint")
