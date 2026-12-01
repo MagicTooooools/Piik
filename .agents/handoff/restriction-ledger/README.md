@@ -2,12 +2,12 @@
 
 The audit of 2026-12-01 listed 114 families of restrictions the project puts on itself. This table has
 each with the audit's verdict, the result of the attack on that verdict where one was made, and its state
-in the code at the merge of the primary line through `f55486e7`. A family is closed when it is fixed with
+in the code at the merge of the primary line through `7d842f88`. A family is closed when it is fixed with
 its commit named, or kept with the outside reason named where the limit lives. `untouched` means the
 restriction stands as the audit found it and nobody has ruled on it since. An untouched family is not a
 verdict that it must go: of forty verdicts that were attacked, twenty-three were refuted at least in part.
 
-Places and values for each item are in the `facts-` files beside this one.
+Places and values for each item are in the `facts-` files beside this one, read at `f55486e7`.
 
 | id | restriction | audit | attack | state |
 | --- | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ Places and values for each item are in the `facts-` files beside this one.
 | R026 | Only the sharer's session may control shared playback | generalize | refuted | kept by the owner: the sharer controls playback, as VideoTogether does |
 | R027 | Pausing drops remote-control grants | generalize | held | untouched |
 | R028 | One producer failure disables the Browser encoding pool for the share | generalize | refuted | untouched |
-| R029 | Site capacity fixed at 128 sessions, 32 active rooms, 64 rooms | generalize | refuted | partly: the 128-session refusal is gone on the primary line (`3cb386d4`); the room counts stand |
+| R029 | Site capacity fixed at 128 sessions, 32 active rooms, 64 rooms | generalize | refuted | closed: the session, active-room and room counts are gone (`3cb386d4`, `7d842f88`) |
 | R030 | Embedded video sharing needs moveBefore, refusing Safari and iOS | generalize | held | untouched |
 | R031 | Capture and page operations refuse each other while one is pending | generalize | held | untouched |
 | R032 | Capacity growth beyond the room number is held in the lab | generalize | refuted | untouched |
@@ -79,7 +79,7 @@ Places and values for each item are in the `facts-` files beside this one.
 | R066 | Reactions limited to one per 800 ms, enforced twice | generalize | not attacked | untouched |
 | R067 | Receiver quality may not be reported live to the writer | generalize | not attacked | untouched |
 | R068 | One room export at a time, and a busy database fails it | generalize | not attacked | untouched |
-| R069 | Live HLS playlists over 64 KiB are refused | generalize | not attacked | untouched |
+| R069 | Live HLS playlists over 64 KiB are refused | generalize | not attacked | closed: a playlist is read whole as one snapshot (`21799786`); what bounds its size is open in the mailbox |
 | R070 | Browser pooling needs a legacy API, two codecs and two fixed layers | keep | not attacked | untouched |
 | R071 | Browser relays must decode and re-encode | measure_first | not attacked | untouched |
 | R072 | Watch reader and page bounds refuse legitimate media | generalize | not attacked | partly: the Core's media-type limit is gone; nine other bounds stand |
@@ -93,14 +93,14 @@ Places and values for each item are in the `facts-` files beside this one.
 | R080 | Fixed unmeasured deadlines turn slow success into failure | generalize | not attacked | partly: the tunnel's 30 s and the updater's clocks are gone; four clocks stand |
 | R081 | Room access rules hide or refuse more than their purpose needs | generalize | not attacked | untouched |
 | R082 | Chat content and overlay limits without a stated basis | generalize | not attacked | untouched |
-| R083 | One pair attempt is governed by three 20-second clocks | generalize | not attacked | untouched |
+| R083 | One pair attempt is governed by three 20-second clocks | generalize | not attacked | closed: the three twenty-second cutoffs are gone (`9f6d05da`) |
 | R084 | NAT prediction budgets and scope fixed pending surveys | keep | not attacked | untouched |
-| R085 | App link requests use single slots and fixed deadlines | generalize | not attacked | partly: the source list's eight-second cutoff is gone on the primary line (`3cb386d4`) |
+| R085 | App link requests use single slots and fixed deadlines | generalize | not attacked | partly: the source list's eight-second cutoff is gone (`80084291`); the single slots stand |
 | R086 | Remote keyboard uses closed key-code tables | generalize | not attacked | untouched |
 | R087 | App website windows deny popups, userinfo links and all permissions | generalize | not attacked | untouched |
 | R088 | No cloud checks run on branches or pull requests | generalize | not attacked | untouched |
 | R089 | Password checks that bound nothing or block the wrong person | generalize | not attacked | untouched |
-| R090 | Per-endpoint degree limit of 64 below the session limit | remove | not attacked | untouched |
+| R090 | Per-endpoint degree limit of 64 below the session limit | remove | not attacked | closed: the pair degree limit and its standby eviction are gone (`9f6d05da`) |
 | G001 | Receiving an attachment needs OPFS createWritable plus Web Locks | keep | not attacked | untouched |
 | G002 | A viewer cannot stop watching while the Watch request or a picture retry is in flight | generalize | not attacked | untouched |
 | G003 | Chat sends one message at a time per room | generalize | not attacked | untouched |
@@ -126,4 +126,4 @@ Places and values for each item are in the `facts-` files beside this one.
 | G023 | Forwarding counts are capped at 20 (MAX_RELAY_CAPACITY) | generalize | not attacked | untouched |
 | G024 | No restore of a deleted (not listed) room from its backup | generalize | not attacked | untouched |
 
-Counts: 5 closed, 2 ruled by the owner, 15 partly changed, 92 untouched, of 114.
+Counts: 9 closed, 2 ruled by the owner, 14 partly changed, 89 untouched, of 114.
