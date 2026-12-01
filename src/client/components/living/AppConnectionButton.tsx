@@ -57,11 +57,11 @@ export function AppConnectionButton({ onConnected, discovery = channelAppDiscove
   const automaticFailed = useRef(false);
   const [automaticHint, setAutomaticHint] = useState(false);
   const [build, setBuild] = useState<AppReleaseIdentity>();
-  const [management, setManagement] = useState<{ url: string; updateSupported: boolean }>();
+  const [management, setManagement] = useState<{ url: string }>();
   const [navigationIssue, setNavigationIssue] = useState<AppNavigationIssue | null>(null);
   const { update: release, refresh: checkRelease } = useReleaseUpdate(build);
-  function rememberBuild(health: (Partial<AppReleaseIdentity> & { updateSupported?: boolean; managementURL?: string }) | null) {
-    setManagement(health?.managementURL ? { url: health.managementURL, updateSupported: health.updateSupported === true } : undefined);
+  function rememberBuild(health: (Partial<AppReleaseIdentity> & { managementURL?: string }) | null) {
+    setManagement(health?.managementURL ? { url: health.managementURL } : undefined);
     setBuild(health?.version && health.revision
       ? { version: health.version, revision: health.revision, packageTarget: health.packageTarget } : undefined);
   }
@@ -347,7 +347,7 @@ export function AppConnectionButton({ onConnected, discovery = channelAppDiscove
         <span>{t("client.launch.version", { version: build.version })}</span>
 
       </p>}
-      {update && <AppReleaseNotice update={update} managementURL={management?.updateSupported ? management.url : undefined} />}
+      {update && <AppReleaseNotice update={update} />}
       <div className="lr-app-connect-actions">
         {!ready && state !== "busy" && state !== "approving" && <button type="button" className={state === "approval" ? "lr-btn is-primary" : "lr-btn"} onClick={() => void connect()}>
           <Glyph name={state === "approval" ? "arrowRight" : "refresh"} size={16} /><span>{t(diagnosis?.next ?? (state === "waking" ? "client.connect.continue" : "common.retry"))}</span>

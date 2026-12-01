@@ -59,16 +59,15 @@ describe("shared App connection entry", () => {
     expect(render(null)).not.toContain("intent://app");
   });
 
-  it("uses one native link to open update management without another discovery click", () => {
+  it("opens the release download and offers a mirror", () => {
     setCopy({ lang: "en" });
     const html = renderToStaticMarkup(createElement(AppReleaseNotice, {
       update: { kind: "update-available", version: "v3.1.0", revision: "b".repeat(40),
         url: "https://github.com/TNTcraftHIM/Piik/releases/tag/v3.1.0",
         releaseURL: "https://github.com/TNTcraftHIM/Piik/releases/tag/v3.1.0" },
-      managementURL: "http://127.0.0.1:39721/client",
     }));
-    expect(html).toContain('href="http://127.0.0.1:39721/client" target="_blank" rel="noopener noreferrer" aria-label="Update in App"');
-    expect(html).not.toContain("?site=");
+    expect(html).toContain('href="https://github.com/TNTcraftHIM/Piik/releases/tag/v3.1.0"');
+    expect(html).toContain("https://atomgit.com/TNTcraftHIM/Piik/releases");
   });
 
   it("keeps an unconnected owner discoverable even after App permission is verified", () => {
@@ -93,7 +92,7 @@ describe("shared App connection entry", () => {
     vi.mocked(useState).mockReturnValueOnce(["ready", vi.fn()])
       .mockReturnValueOnce([false, vi.fn()]).mockReturnValueOnce([false, vi.fn()])
       .mockReturnValueOnce([undefined, vi.fn()])
-      .mockReturnValueOnce([{ url: "http://127.0.0.1:39721/client", updateSupported: false }, vi.fn()]);
+      .mockReturnValueOnce([{ url: "http://127.0.0.1:39721/client" }, vi.fn()]);
     const html = renderToStaticMarkup(createElement(AppConnectionButton, { connected: true }));
     expect(html).toContain('target="_blank" rel="noopener noreferrer" aria-label="Manage sites"');
     expect(html).toContain("bookmarks=1");
@@ -412,7 +411,7 @@ describe("App connection approval", () => {
     page.native.discoverNativeHealth.mockResolvedValue({ managementURL: "http://127.0.0.1:39721/client" });
     page.window.dispatchEvent(new Event("focus"));
     await settle();
-    expect(page.setManagement).toHaveBeenLastCalledWith({ url: "http://127.0.0.1:39721/client", updateSupported: false });
+    expect(page.setManagement).toHaveBeenLastCalledWith({ url: "http://127.0.0.1:39721/client" });
     page.native.discoverNativeHealth.mockResolvedValue(null);
     page.window.dispatchEvent(new Event("focus"));
     await settle();
@@ -491,7 +490,7 @@ describe("App connection approval", () => {
       const connectedPage = mount(true, "idle", false, true, channelAppDiscovery, false, true, null, first);
       try {
         await vi.waitFor(() => expect(connectedPage.setManagement).toHaveBeenCalled());
-        expect(connectedPage.setManagement).toHaveBeenLastCalledWith({ url: `http://127.0.0.1:${first}/client`, updateSupported: false });
+        expect(connectedPage.setManagement).toHaveBeenLastCalledWith({ url: `http://127.0.0.1:${first}/client` });
       } finally { connectedPage.cleanup(); }
     } finally { page.cleanup(); }
   });

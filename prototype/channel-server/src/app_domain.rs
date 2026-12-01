@@ -728,7 +728,6 @@ mod tests {
                 window_navigation: None,
                 cloudflared,
                 ice_servers: vec![],
-                update: Default::default(),
             },
             port: 0,
             token: "test".into(),
@@ -744,7 +743,6 @@ mod tests {
             desktop: Desktop::new(),
             voice_shortcuts: Default::default(),
             external_inputs: Default::default(),
-            update: super::super::update::Owner::disabled(),
             capture_targets: CaptureTargetReader::default(),
             capture_microphones: CaptureTargetReader::default(),
         })
