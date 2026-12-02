@@ -56,42 +56,47 @@ routers ... have a surprisingly low limit on active sessions".
 
 ## What follows
 
-1. **By its letter the rule is ICE's.** It binds an ICE agent's gathering
-   and checks. The preparation runs beside the agent and hands it a pair.
-2. **By its reason it is the preparation's too, and most of all the
-   pool's.** The reason is the rate at which a NAT will create mappings.
-   The pool creates 256 of them, one every 2 ms, on the NAT that is hardest
-   to cross. That is two and a half times the rate the working group found
-   well supported, and five times Tailscale's. A NAT that drops what it
-   will not map says nothing: the pool is smaller than 256 and only the
-   hit rate shows it.
-3. **The floor counts every agent at once.** The preparation and the ICE
-   agent of the same pair can both be sending. The text's "as though there
-   were one global Ta value" is about that sum.
-4. **The cost of the floor is small.** At 5 ms the pool is ready after
-   1.28 s in place of 0.51 s. The search reaches 1,000 ports inside the
-   five seconds of its phase in place of 1,024 in two. With 256 mappings
-   among 64,512 ports that is a hit in 98.18 of 100 against 98.35.
-5. **The pool has a second cost that no budget counts.** Its sockets close
-   and its mappings stay on the NAT for the NAT's timeout, two minutes at
-   least. `POOL_SOCKETS` counts descriptors in this process. The scarce
-   thing on the path is external ports for each subscriber over that time,
-   which a carrier's NAT is required to be able to limit.
+1. **By its letter the rule is ICE's.** It binds the transactions an ICE
+   agent starts in gathering and in its checks. The preparation runs beside
+   the agent and hands it a pair.
+2. **By its reason it reaches the packets that create mappings, which are
+   the pool's first ones.** The reason is the rate at which a NAT will
+   create mappings. The pool creates 256 of them, one every 2 ms, on the
+   side whose mapping is irregular: two and a half times the rate the
+   working group found well supported. A NAT that drops what it will not
+   map says nothing: the pool is smaller than 256 and only the hit rate
+   shows it.
+3. **It does not reach the rest.** The search sends from one socket whose
+   mapping is regular, so a new port at the peer is no new mapping at its
+   own NAT. Replies, and requests repeated on a tuple that exists, create
+   none either. Tailscale's 100 ports a second is a figure for a search and
+   libwebrtc's 48 ms is an interval for a pair's checks: neither is a floor
+   for priming a pool.
+4. **The cost is on the pool alone.** At 5 ms it is ready after 1.28 s in
+   place of 0.51 s. The search waits for the pool's readiness with no clock
+   of its own, and its timing and its 1,024 ports are untouched.
+5. **What a pool leaves on the NAT.** Its sockets close and its mappings
+   stay for the NAT's timeout, two minutes at least where the NAT follows
+   RFC 4787. From the primary line: one admitted pair lease starts one
+   preparation and a replay opens no new pool; two permits bound the pools
+   open at one moment; nothing bounds pools over a mapping's lifetime, and
+   none is proposed.
 
 ## Proposed
 
-- One spacing of 5 ms for every packet the preparation sends, the rounds
-  of the regular case included, with RFC 8445's sentence as the constant's
-  source.
-- Nothing is built for the sum with the ICE agent. The preparation's own
-  packets keep the floor, and the agent keeps its own.
+The pool's priming is spaced at 5 ms, with RFC 8445's sentence as the
+constant's source. The search, the replies and the regular case stay as
+they are.
+
+On evidence. A count of external tuples on one NAT can show 2 ms losing
+mappings there. It cannot show 2 ms safe on another NAT. The working group's
+5 ms is a finding across devices, so it is the value to hold until counts
+from several NATs argue for a faster one.
 
 ## Not established
 
-- How many pools one endpoint can open inside two minutes, across pairs and
-  repeated attempts. That number times 256 is what the NAT holds.
 - What limit on ports or on new mappings a given carrier applies. The texts
   require the limit to exist and name no value.
 - Any of this on a real NAT. The field tool can count how many of a pool's
-  256 mappings a peer sees at each spacing, and that count is the
-  measurement this note lacks.
+  256 mappings a peer sees at each spacing, and counts from several NATs are
+  the measurement this note lacks.
