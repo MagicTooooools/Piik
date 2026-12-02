@@ -39,10 +39,7 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use captures::{
-    edit_capture, publish_capture_settings, transfer_source, Capture, CaptureEffect, CapturePhase,
-    PageCaptures, SourceKind, SourceLease,
-};
+use captures::{Capture, CaptureEffect, CapturePhase, PageCaptures, SourceKind, SourceLease};
 use futures_util::{
     future::{AbortHandle, Abortable, BoxFuture, Shared},
     stream::FuturesUnordered,
@@ -253,6 +250,13 @@ fn control_event_message(pages: &page::Connection, event: Value) -> Message {
         }
     }
     Message::Text(event.to_string().into())
+}
+
+fn null_reply(
+    id: String,
+    work: impl Future<Output = Result<()>> + Send + 'static,
+) -> BoxFuture<'static, Value> {
+    async move { control_reply(id, work.await.map(|()| Value::Null)) }.boxed()
 }
 
 fn control_reply(id: String, result: Result<Value>) -> Value {
@@ -1616,7 +1620,6 @@ async fn connection(
             let mut voice_shortcuts = app.voice_shortcuts.connect();
             let mut captures = PageCaptures::default();
             let mut operations = FuturesUnordered::new();
-            let mut capture_stops = FuturesUnordered::new();
             let mut opening: Option<BoxFuture<'static, Value>> = None;
             let mut metrics: Option<BoxFuture<'static, Value>> = None;
             let mut targets = None;
@@ -1853,22 +1856,6 @@ async fn connection(
                         timeout(IO_TIMEOUT, writer.send(Message::Text(response.to_string().into()))).await??;
                         continue;
                     }
-                    Some((id, publication_id, capture_id, result)) = capture_stops.next(), if !capture_stops.is_empty() => {
-                        let result: Result<()> = result;
-                        let result = result.and_then(|()| {
-                            let capture = captures.publications.get_mut(&publication_id).ok_or_else(|| anyhow!("capture_unavailable"))?;
-                            anyhow::ensure!(capture.active.as_ref().is_some_and(|lease| lease.id() == capture_id), "capture_unavailable");
-                            capture.active = None;
-                            if capture.pending.is_none() {
-                                captures.publications.remove(&publication_id);
-                                external_page.remove(publication_id);
-                            }
-                            Ok(())
-                        });
-                        let response = control_reply(id, result.map(|()| Value::Null));
-                        timeout(IO_TIMEOUT, writer.send(Message::Text(response.to_string().into()))).await??;
-                        continue;
-                    }
                     Some(response) = operations.next(), if !operations.is_empty() => {
                         let response: Value = response;
                         timeout(IO_TIMEOUT, writer.send(Message::Text(response.to_string().into()))).await??;
@@ -1888,6 +1875,10 @@ async fn connection(
                         for effect in effects {
                             let event = match effect {
                                 CaptureEffect::Write(value) => Some(value),
+                                CaptureEffect::RemovePermit(publication) => {
+                                    external_page.remove(publication);
+                                    None
+                                }
                                 CaptureEffect::ClosePermit(publication) => external_page.remove(publication)
                                     .then(|| external_input_event(publication, None, None, true, None)),
                                 CaptureEffect::RetireExternal { publication_id, generation } =>
@@ -2255,8 +2246,7 @@ async fn connection(
                         }
                     }
                     Operation::CancelCapture { publication_id } | Operation::CancelExternalInput { publication_id }
-                        if captures.publications.get(&publication_id).and_then(|capture| capture.pending.as_ref())
-                            .is_some_and(|pending| matches!(pending.phase, CapturePhase::Committing(_))) =>
+                        if captures.commit_submitted(publication_id) =>
                     {
                         Err(anyhow!("capture_pending"))
                     }
@@ -2271,20 +2261,13 @@ async fn connection(
                         Ok(Value::Null)
                     }
                     Operation::CancelCapture { publication_id } => {
-                        let cancel =
-                            captures.publications.get_mut(&publication_id).and_then(|capture| {
-                                capture.pending.take_if(|pending| pending.kind == SourceKind::Capture);
-                                capture.lease().map(CaptureLease::cancel_microphone)
-                            });
-                        match cancel {
-                            Some(Ok(cancel)) => {
-                                operations.push(async move {
-                                    control_reply(request.id, cancel.await.map(|()| Value::Null))
-                                }.boxed());
+                        match captures.cancel_native(publication_id) {
+                            Ok(Some(cancel)) => {
+                                operations.push(null_reply(request.id, cancel));
                                 continue;
                             }
-                            Some(Err(error)) => Err(error),
-                            None => Ok(Value::Null),
+                            Err(error) => Err(error),
+                            Ok(None) => Ok(Value::Null),
                         }
                     }
                     Operation::TransferSource {
@@ -2292,36 +2275,34 @@ async fn connection(
                         capture_id,
                         to_session_id,
                     } => {
-                        let lease = captures.publications
-                            .get(&publication_id)
-                            .and_then(Capture::source)
-                            .filter(|lease| lease.id() == capture_id);
-                        if let Some(lease) = lease {
-                            let commands = host.clone();
-                            let scope = lease.scope().clone();
-                            let capture_id = lease.producer_id();
-                            operations.push(async move {
-                                let result = transfer_source(&commands, scope, capture_id, to_session_id).await;
-                                control_reply(request.id, result.map(|()| Value::Null))
-                            }.boxed());
-                            continue;
-                        } else {
-                            Err(anyhow!("capture_unavailable"))
+                        match captures.transfer_source(
+                            publication_id,
+                            capture_id,
+                            to_session_id,
+                            &host,
+                        ) {
+                            Ok(work) => {
+                                operations.push(null_reply(request.id, work));
+                                continue;
+                            }
+                            Err(error) => Err(error),
                         }
                     }
-                    Operation::StopCapture { publication_id, capture_id: Some(capture_id), successor_watch_id: Some(successor_watch_id) } => {
-                        if let Some(lease) = captures.publications.get(&publication_id).and_then(Capture::source)
-                            .filter(|lease| lease.id() == capture_id) {
-                            let commands = host.clone();
-                            let scope = lease.scope().clone();
-                            let producer = lease.producer_id();
-                            capture_stops.push(async move {
-                                let result = edit_capture(&commands, scope, producer, CaptureEdit::Stop { successor_watch_id }).await;
-                                (request.id, publication_id, capture_id, result)
-                            }.boxed());
-                            continue;
+                    Operation::StopCapture {
+                        publication_id,
+                        capture_id: Some(capture_id),
+                        successor_watch_id: Some(successor_watch_id),
+                    } => {
+                        match captures.stop_with_successor(
+                            &request.id,
+                            publication_id,
+                            capture_id,
+                            successor_watch_id,
+                            &host,
+                        ) {
+                            Ok(()) => continue,
+                            Err(error) => Err(error),
                         }
-                        Err(anyhow!("capture_unavailable"))
                     }
                     Operation::StopCapture { publication_id, capture_id: None, successor_watch_id: None } => {
                         retire_page_capture(&mut writer, &mut external_page, &mut captures.publications, publication_id).await?;
@@ -2341,40 +2322,18 @@ async fn connection(
                     Operation::CaptureAudioSettings {
                         publication_id,
                         settings,
-                    } => captures.publications
-                        .get_mut(&publication_id)
-                        .ok_or_else(|| anyhow!("capture_unavailable"))
-                        .and_then(|capture| capture.configure_audio(settings))
-                        .map(|_| Value::Null),
+                    } => captures
+                        .configure_audio(publication_id, settings)
+                        .map(|()| Value::Null),
                     Operation::CaptureVideoSettings {
                         publication_id,
                         capture_id,
                         settings,
                     } => {
-                        let update = captures.publications
-                            .get(&publication_id)
-                            .and_then(Capture::lease)
-                            .filter(|lease| lease.id == capture_id)
-                            .ok_or_else(|| anyhow!("capture_unavailable"))
-                            .and_then(|lease| {
-                                let commands = host.clone();
-                                let scope = lease.scope.clone();
-                                let producer = lease.producer_id();
-                                lease.configure_video(settings, async move {
-                                    publish_capture_settings(
-                                        &commands,
-                                        scope,
-                                        producer,
-                                        settings.into(),
-                                    )
-                                    .await
-                                })
-                            });
-                        match update {
-                            Ok(update) => {
-                                operations.push(async move {
-                                    control_reply(request.id, update.await.map(|()| Value::Null))
-                                }.boxed());
+                        match captures.configure_video(publication_id, capture_id, settings, &host)
+                        {
+                            Ok(work) => {
+                                operations.push(null_reply(request.id, work));
                                 continue;
                             }
                             Err(error) => Err(error),
@@ -2387,15 +2346,13 @@ async fn connection(
                         settings,
                     } => {
                         let (picker, ready) = oneshot::channel();
-                        let update = captures.publications.get(&publication_id)
-                            .ok_or_else(|| anyhow!("capture_unavailable"))
-                            .and_then(|capture| {
-                                let audio = capture
-                                    .audio()
-                                    .ok_or_else(|| anyhow!("capture_unavailable"))?;
-                                let current = capture.lease().map(|lease| lease.id);
-                                audio.configure_microphone(&room_id, capture_id, current, settings, picker)
-                            });
+                        let update = captures.configure_microphone(
+                            publication_id,
+                            capture_id,
+                            &room_id,
+                            settings,
+                            picker,
+                        );
                         match update {
                             Ok(update) => {
                                 let events = control_events.clone();
@@ -2443,23 +2400,12 @@ async fn connection(
                             } => (publication_id, None, CaptureEdit::DirectLimit(limit)),
                             _ => unreachable!(),
                         };
-                        let lease = captures.publications
-                            .get(&publication_id)
-                            .and_then(Capture::source)
-                            .filter(|lease| {
-                                expected_capture.is_none_or(|id| lease.id() == id)
-                            });
-                        if let Some(lease) = lease {
-                            let commands = host.clone();
-                            let scope = lease.scope().clone();
-                            let capture_id = lease.producer_id();
-                            operations.push(async move {
-                                let result = edit_capture(&commands, scope, capture_id, edit).await;
-                                control_reply(request.id, result.map(|()| Value::Null))
-                            }.boxed());
-                            continue;
-                        } else {
-                            Err(anyhow!("capture_unavailable"))
+                        match captures.edit(publication_id, expected_capture, edit, &host) {
+                            Ok(work) => {
+                                operations.push(null_reply(request.id, work));
+                                continue;
+                            }
+                            Err(error) => Err(error),
                         }
                     }
                     Operation::InputPolicy {
@@ -2469,19 +2415,15 @@ async fn connection(
                         password,
                         simultaneous,
                     } => {
-                        let policy = captures.publications
-                            .get(&publication_id)
-                            .and_then(Capture::lease)
-                            .filter(|lease| lease.id == capture_id)
-                            .ok_or_else(|| anyhow!("input_source_unavailable"))
-                            .and_then(|lease| {
-                                lease.set_input_policy(mode, password, simultaneous)
-                            });
-                        match policy {
-                            Ok(policy) => {
-                                operations.push(async move {
-                                    control_reply(request.id, policy.await.map(|()| Value::Null))
-                                }.boxed());
+                        match captures.set_input_policy(
+                            publication_id,
+                            capture_id,
+                            mode,
+                            password,
+                            simultaneous,
+                        ) {
+                            Ok(work) => {
+                                operations.push(null_reply(request.id, work));
                                 continue;
                             }
                             Err(error) => Err(error),
@@ -2492,28 +2434,14 @@ async fn connection(
                         controller_session_id,
                         intent,
                         allow,
-                    } => (|| -> Result<Value> {
-                        let lease = captures.publications
-                            .get(&publication_id)
-                            .and_then(Capture::lease)
-                            .ok_or_else(|| anyhow!("input_source_unavailable"))?;
-                        let source = lease
-                            .remote
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("input_source_unavailable"))?;
-                        source.decide(controller_session_id, intent, allow)?;
-                        Ok(Value::Null)
-                    })(),
+                    } => captures
+                        .decide_input(publication_id, controller_session_id, intent, allow)
+                        .map(|()| Value::Null),
                     Operation::InputShortcut {
                         publication_id,
                         key,
                     } => {
-                        let shortcut = captures.publications
-                            .get(&publication_id)
-                            .and_then(Capture::lease)
-                            .and_then(|lease| lease.remote.as_ref())
-                            .ok_or_else(|| anyhow!("input_source_unavailable"))
-                            .and_then(|source| source.set_shortcut(key));
+                        let shortcut = captures.set_input_shortcut(publication_id, key);
                         match shortcut {
                             Ok(shortcut) => {
                                 let desktop = app.desktop.clone();
@@ -4867,7 +4795,8 @@ mod tests {
         .into();
         for acknowledgement in [Ok(()), Err("room_rejected".to_owned())] {
             let (commands, mut requests) = mpsc::channel(1);
-            let update = publish_capture_settings(&commands, scope.clone(), producer, ceiling);
+            let update =
+                captures::publish_capture_settings(&commands, scope.clone(), producer, ceiling);
             tokio::pin!(update);
             let request = tokio::select! {
                 request = requests.recv() => request.unwrap(),

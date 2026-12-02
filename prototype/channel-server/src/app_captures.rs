@@ -2,20 +2,27 @@ use super::*;
 use futures_util::future::Aborted;
 use piik_channel_native::{
     capture::VideoCodec,
-    session::{CommitCapture, EditCapture, PrepareCapture, PublishCaptureSettings, TransferSource},
+    peer::CaptureScope,
+    session::{
+        CaptureEdit, CommitCapture, EditCapture, PrepareCapture, PublishCaptureSettings,
+        TransferSource,
+    },
 };
 
 type StartCompletion = (String, Uuid, AbortHandle, Result<CaptureResult>);
+type StopCompletion = (String, Uuid, Uuid, Result<()>);
 
 #[derive(Default)]
 pub(super) struct PageCaptures {
     starts: FuturesUnordered<BoxFuture<'static, StartCompletion>>,
+    stops: FuturesUnordered<BoxFuture<'static, StopCompletion>>,
     pub(super) publications: BTreeMap<Uuid, Capture>,
 }
 
 pub(super) enum CaptureEffect {
     Write(Value),
     ClosePermit(Uuid),
+    RemovePermit(Uuid),
     RetireExternal {
         publication_id: Uuid,
         generation: Uuid,
@@ -24,6 +31,7 @@ pub(super) enum CaptureEffect {
 
 enum Completion {
     Start(StartCompletion),
+    Stop(StopCompletion),
     Observed(Uuid, Observation),
 }
 
@@ -108,12 +116,14 @@ impl PageCaptures {
                 .map(|(&id, capture)| observe(capture, id))
                 .collect();
             tokio::select! {
+                Some(stop) = self.stops.next() => Completion::Stop(stop),
                 Some(start) = self.starts.next() => Completion::Start(start),
                 Some((publication, observation)) = observations.next() => Completion::Observed(publication, observation),
                 else => std::future::pending().await,
             }
         };
         match completion {
+            Completion::Stop(stop) => self.finish_stop(stop),
             Completion::Start(start) => self.finish_start(start, has_recorded_end, has_permit),
             Completion::Observed(publication, observation) => self
                 .finish_observation(publication, observation)
@@ -387,6 +397,246 @@ impl PageCaptures {
         Ok(())
     }
 
+    pub(super) fn commit_submitted(&self, publication_id: Uuid) -> bool {
+        self.publications
+            .get(&publication_id)
+            .and_then(|capture| capture.pending.as_ref())
+            .is_some_and(|pending| matches!(pending.phase, CapturePhase::Committing(_)))
+    }
+
+    pub(super) fn cancel_native(
+        &mut self,
+        publication_id: Uuid,
+    ) -> Result<Option<impl Future<Output = Result<()>> + Send + 'static>> {
+        self.publications
+            .get_mut(&publication_id)
+            .and_then(|capture| {
+                capture
+                    .pending
+                    .take_if(|pending| pending.kind == SourceKind::Capture);
+                capture.lease().map(CaptureLease::cancel_microphone)
+            })
+            .transpose()
+    }
+
+    fn source_request(
+        &self,
+        publication_id: Uuid,
+        expected_capture: Option<Uuid>,
+        commands: &mpsc::Sender<HostCommand>,
+        command: impl FnOnce(CaptureScope, Uuid, oneshot::Sender<Result<(), String>>) -> HostCommand
+            + Send
+            + 'static,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+        let lease = self
+            .publications
+            .get(&publication_id)
+            .and_then(Capture::source)
+            .filter(|lease| expected_capture.is_none_or(|id| lease.id() == id))
+            .ok_or_else(|| anyhow!("capture_unavailable"))?;
+        let scope = lease.scope().clone();
+        let producer = lease.producer_id();
+        let commands = commands.clone();
+        Ok(async move {
+            session::request(commands.reserve().await, |result| {
+                command(scope, producer, result)
+            })
+            .await?
+            .map_err(anyhow::Error::msg)
+        })
+    }
+
+    pub(super) fn transfer_source(
+        &self,
+        publication_id: Uuid,
+        capture_id: Uuid,
+        to_session_id: Uuid,
+        commands: &mpsc::Sender<HostCommand>,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+        self.source_request(
+            publication_id,
+            Some(capture_id),
+            commands,
+            move |scope, capture_id, result| {
+                HostCommand::TransferSource(TransferSource {
+                    scope,
+                    capture_id,
+                    to_session_id,
+                    result,
+                })
+            },
+        )
+    }
+
+    pub(super) fn edit(
+        &self,
+        publication_id: Uuid,
+        expected_capture: Option<Uuid>,
+        edit: CaptureEdit,
+        commands: &mpsc::Sender<HostCommand>,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+        self.source_request(
+            publication_id,
+            expected_capture,
+            commands,
+            move |scope, capture_id, result| {
+                HostCommand::EditCapture(EditCapture {
+                    scope,
+                    capture_id,
+                    edit,
+                    result,
+                })
+            },
+        )
+    }
+
+    pub(super) fn stop_with_successor(
+        &mut self,
+        id: &str,
+        publication_id: Uuid,
+        capture_id: Uuid,
+        successor_watch_id: Uuid,
+        commands: &mpsc::Sender<HostCommand>,
+    ) -> Result<()> {
+        let stop = self.edit(
+            publication_id,
+            Some(capture_id),
+            CaptureEdit::Stop { successor_watch_id },
+            commands,
+        )?;
+        let id = id.to_owned();
+        self.stops
+            .push(async move { (id, publication_id, capture_id, stop.await) }.boxed());
+        Ok(())
+    }
+
+    fn finish_stop(
+        &mut self,
+        (id, publication_id, capture_id, result): StopCompletion,
+    ) -> Vec<CaptureEffect> {
+        let mut effects = Vec::new();
+        let result = result.and_then(|()| {
+            let capture = self
+                .publications
+                .get_mut(&publication_id)
+                .ok_or_else(|| anyhow!("capture_unavailable"))?;
+            anyhow::ensure!(
+                capture
+                    .active
+                    .as_ref()
+                    .is_some_and(|lease| lease.id() == capture_id),
+                "capture_unavailable"
+            );
+            capture.active = None;
+            if capture.pending.is_none() {
+                self.publications.remove(&publication_id);
+                effects.push(CaptureEffect::RemovePermit(publication_id));
+            }
+            Ok(Value::Null)
+        });
+        effects.push(CaptureEffect::Write(control_reply(id, result)));
+        effects
+    }
+
+    pub(super) fn configure_audio(
+        &mut self,
+        publication_id: Uuid,
+        settings: SourceAudioSettings,
+    ) -> Result<()> {
+        self.publications
+            .get_mut(&publication_id)
+            .ok_or_else(|| anyhow!("capture_unavailable"))?
+            .configure_audio(settings)
+    }
+
+    pub(super) fn configure_video(
+        &self,
+        publication_id: Uuid,
+        capture_id: Uuid,
+        settings: Settings,
+        commands: &mpsc::Sender<HostCommand>,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+        let lease = self
+            .publications
+            .get(&publication_id)
+            .and_then(Capture::lease)
+            .filter(|lease| lease.id == capture_id)
+            .ok_or_else(|| anyhow!("capture_unavailable"))?;
+        let commands = commands.clone();
+        let scope = lease.scope.clone();
+        let producer = lease.producer_id();
+        lease.configure_video(settings, async move {
+            publish_capture_settings(&commands, scope, producer, settings.into()).await
+        })
+    }
+
+    pub(super) fn configure_microphone(
+        &self,
+        publication_id: Uuid,
+        capture_id: Uuid,
+        room_id: &str,
+        settings: SourceMicrophoneSettings,
+        picker: oneshot::Sender<Uuid>,
+    ) -> Result<impl Future<Output = Result<SourceMicrophoneSettings>> + Send + 'static> {
+        let capture = self
+            .publications
+            .get(&publication_id)
+            .ok_or_else(|| anyhow!("capture_unavailable"))?;
+        let audio = capture
+            .audio()
+            .ok_or_else(|| anyhow!("capture_unavailable"))?;
+        audio.configure_microphone(
+            room_id,
+            capture_id,
+            capture.lease().map(|lease| lease.id),
+            settings,
+            picker,
+        )
+    }
+
+    pub(super) fn set_input_policy(
+        &self,
+        publication_id: Uuid,
+        capture_id: Uuid,
+        mode: Mode,
+        password: Option<String>,
+        simultaneous: Option<bool>,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+        self.publications
+            .get(&publication_id)
+            .and_then(Capture::lease)
+            .filter(|lease| lease.id == capture_id)
+            .ok_or_else(|| anyhow!("input_source_unavailable"))?
+            .set_input_policy(mode, password, simultaneous)
+    }
+
+    fn input_source(&self, publication_id: Uuid) -> Result<&piik_channel_native::input::Source> {
+        self.publications
+            .get(&publication_id)
+            .and_then(Capture::lease)
+            .and_then(|lease| lease.remote.as_ref())
+            .ok_or_else(|| anyhow!("input_source_unavailable"))
+    }
+
+    pub(super) fn decide_input(
+        &self,
+        publication_id: Uuid,
+        controller_session_id: Uuid,
+        intent: Uuid,
+        allow: bool,
+    ) -> Result<()> {
+        self.input_source(publication_id)?
+            .decide(controller_session_id, intent, allow)
+    }
+
+    pub(super) fn set_input_shortcut(
+        &self,
+        publication_id: Uuid,
+        key: u8,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+        self.input_source(publication_id)?.set_shortcut(key)
+    }
+
     fn install_prepared(
         &mut self,
         publication_id: Uuid,
@@ -517,7 +767,7 @@ enum CaptureResult {
     Committed(SourceLease),
 }
 impl Capture {
-    pub(super) fn audio(&self) -> Option<&CaptureAudio> {
+    fn audio(&self) -> Option<&CaptureAudio> {
         self.audio.as_ref().map(|audio| &audio.mixer)
     }
 
@@ -588,7 +838,7 @@ impl Capture {
         });
         Ok((request, registration))
     }
-    pub(super) fn configure_audio(&mut self, settings: SourceAudioSettings) -> Result<()> {
+    fn configure_audio(&mut self, settings: SourceAudioSettings) -> Result<()> {
         settings.validate()?;
         anyhow::ensure!(
             self.lease().is_some() || self.pending.is_some(),
@@ -687,42 +937,6 @@ async fn commit_capture(
     }
     Ok(lease)
 }
-pub(super) async fn transfer_source(
-    commands: &mpsc::Sender<HostCommand>,
-    scope: piik_channel_native::peer::CaptureScope,
-    capture_id: Uuid,
-    to_session_id: Uuid,
-) -> Result<()> {
-    session::request(commands.reserve().await, |result| {
-        HostCommand::TransferSource(TransferSource {
-            scope,
-            capture_id,
-            to_session_id,
-            result,
-        })
-    })
-    .await?
-    .map_err(anyhow::Error::msg)
-}
-
-pub(super) async fn edit_capture(
-    commands: &mpsc::Sender<HostCommand>,
-    scope: piik_channel_native::peer::CaptureScope,
-    capture_id: Uuid,
-    edit: CaptureEdit,
-) -> Result<()> {
-    session::request(commands.reserve().await, |result| {
-        HostCommand::EditCapture(EditCapture {
-            scope,
-            capture_id,
-            edit,
-            result,
-        })
-    })
-    .await?
-    .map_err(anyhow::Error::msg)
-}
-
 pub(super) async fn publish_capture_settings(
     commands: &mpsc::Sender<HostCommand>,
     scope: piik_channel_native::peer::CaptureScope,
@@ -777,14 +991,21 @@ mod tests {
             })
             .is_err());
         assert_eq!(capture.audio_settings, muted);
-        capture.pending = None;
+        let publication = Uuid::new_v4();
+        let mut captures = PageCaptures::default();
+        captures.publications.insert(publication, capture);
+        captures.cancel_native(publication).unwrap();
         assert_eq!(
-            capture.configure_audio(old).unwrap_err().to_string(),
+            captures
+                .configure_audio(publication, old)
+                .unwrap_err()
+                .to_string(),
             "capture_unavailable"
         );
-        let mut captures = BTreeMap::from([(Uuid::new_v4(), capture)]);
-        captures.retain(|_, capture| capture.pending.is_some() || capture.active.is_some());
-        assert!(captures.is_empty());
+        captures
+            .publications
+            .retain(|_, capture| capture.pending.is_some() || capture.active.is_some());
+        assert!(captures.publications.is_empty());
     }
 
     #[cfg(feature = "capture")]
