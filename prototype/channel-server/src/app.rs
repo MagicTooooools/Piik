@@ -1287,7 +1287,7 @@ async fn retire_page_capture(
     }
     if let Some(capture) = captures.remove(&publication_id) {
         if let Some(CapturePhase::Committing(generation)) = capture.pending.as_ref().map(|p| &p.phase) {
-            if external_page.resources.get(generation).is_some_and(|resource| resource.ended.peek().is_some()) {
+            if external_page.resources.get(generation).is_some_and(|resource| resource.termination.result.is_some()) {
                 external_page.resources.remove(generation);
             }
         }
@@ -1663,9 +1663,9 @@ fn retire_external(
     page: &mut whip::Page,
     publication: Uuid,
     generation: Uuid,
-    ended: Result<(), String>,
 ) -> Option<Value> {
-    let resource = page.resources.remove(&generation)?;
+    let mut resource = page.resources.remove(&generation)?;
+    let ended = resource.termination.result.take()?;
     let capture = captures.get_mut(&publication)?;
     if !capture.retire_producer(generation)
         || !page.permits.get(&publication).is_some_and(|permit| permit.id == resource.permit)
@@ -1826,8 +1826,6 @@ async fn connection(
             let mut external_ends: FuturesUnordered<
                 BoxFuture<'static, (Uuid, Uuid, Result<(), String>)>,
             > = FuturesUnordered::new();
-            let mut external_deletes: FuturesUnordered<BoxFuture<'static, ()>> =
-                FuturesUnordered::new();
             let mut external_authorizations: FuturesUnordered<
                 BoxFuture<
                     'static,
@@ -1926,17 +1924,14 @@ async fn connection(
                                 }.boxed());
                             }
                             whip::Request::Delete { permit, generation, response } => {
-                                let Some(resource) = external_page.resources.get_mut(&generation).filter(|r| r.permit == permit.id) else { let _ = response.send(Err(StatusCode::NOT_FOUND)); continue; };
-                                if resource.deleting { let _ = response.send(Err(StatusCode::CONFLICT)); continue; }
-                                resource.deleting = true;
-                                resource.control.stop();
-                                let ended = resource.ended.clone();
-                                external_deletes.push(async move { let _ = ended.await; let _ = response.send(Ok(())); }.boxed());
+                                let Some(resource) = external_page.resources.get_mut(&generation).filter(|r| r.permit == permit.id) else {
+                                    response.send_replace(Some(StatusCode::NOT_FOUND)); continue;
+                                };
+                                if resource.termination.request_delete(response) { resource.control.stop(); }
                             }
                         }
                         continue;
                     }
-                    Some(()) = external_deletes.next(), if !external_deletes.is_empty() => { continue; }
                     Some((permit, cancel, response, prepared)) = external_offers.next(), if !external_offers.is_empty() => {
                         let publication_id = permit.publication;
                         if cancel.is_aborted() || permit.stopped() || response.is_closed() {
@@ -1951,9 +1946,10 @@ async fn connection(
                                 pending.request = cancel.clone();
                                 pending.phase = CapturePhase::WaitingForExternal(generation);
                                 let ended = prepared.lease.ended.take().expect("external generation owns completion");
-                                let ended: whip::Ended = async move { ended.await.unwrap_or_else(|_| Err("external_input_stopped".into())) }.boxed().shared();
-                                external_page.resources.insert(generation, whip::Resource { permit: permit.id, control: prepared.lease.control(), ended: ended.clone(), deleting: false });
-                                external_ends.push(async move { (publication_id, generation, ended.await) }.boxed());
+                                external_page.resources.insert(generation, whip::Resource { permit: permit.id, control: prepared.lease.control(), termination: Default::default() });
+                                external_ends.push(async move {
+                                    (publication_id, generation, ended.await.unwrap_or_else(|_| Err("external_input_stopped".into())))
+                                }.boxed());
                                 if response.send(Ok((generation, prepared.answer))).is_err() { prepared.lease.stop(); }
                                 external_ready.push(async move {
                                     let mut revoked = permit.cancelled();
@@ -2012,10 +2008,12 @@ async fn connection(
                         continue;
                     }
                     Some((publication_id, generation, ended)) = external_ends.next(), if !external_ends.is_empty() => {
+                        let Some(resource) = external_page.resources.get_mut(&generation) else { continue; };
+                        resource.termination.finish(ended);
                         if captures.get_mut(&publication_id).and_then(|capture| capture.pending_for(generation)).is_some_and(|pending| matches!(pending.phase, CapturePhase::Committing(_))) {
                             continue;
                         }
-                        if let Some(event) = retire_external(&mut captures, &mut external_page, publication_id, generation, ended) {
+                        if let Some(event) = retire_external(&mut captures, &mut external_page, publication_id, generation) {
                             timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
                         }
                         continue;
@@ -2137,7 +2135,7 @@ async fn connection(
                             let pending = captures.get(&publication_id)?.pending.as_ref()?;
                             if pending.kind != SourceKind::External { return None; }
                             let CapturePhase::Committing(generation) = pending.phase else { return None; };
-                            Some((generation, external_page.resources.get(&generation)?.ended.peek()?.clone()))
+                            external_page.resources.get(&generation)?.termination.result.as_ref().map(|_| generation)
                         }).flatten();
                         let mut initial_input = None;
                         let mut initial_audio = None;
@@ -2214,8 +2212,8 @@ async fn connection(
                         }
                         let response = control_reply(id, result);
                         timeout(IO_TIMEOUT, writer.send(Message::Text(response.to_string().into()))).await??;
-                        if let Some((generation, ended)) = ended {
-                            if let Some(event) = retire_external(&mut captures, &mut external_page, publication_id, generation, ended) {
+                        if let Some(generation) = ended {
+                            if let Some(event) = retire_external(&mut captures, &mut external_page, publication_id, generation) {
                                 timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
                             }
                         }
@@ -3560,6 +3558,8 @@ mod lifecycle_tests {
         impl Drop for PendingHttp {
             fn drop(&mut self) { let _ = self.0.send(()); }
         }
+        let sibling_release = Arc::new(tokio::sync::Notify::new());
+        let release_sibling = sibling_release.clone();
         let http = tokio::spawn(async move {
             axum::serve(
                 origin,
@@ -3568,6 +3568,7 @@ mod lifecycle_tests {
                     get(move |headers: HeaderMap| {
                         let entered = entered.clone();
                         let released = released.clone();
+                        let release_sibling = release_sibling.clone();
                         async move {
                             let value = headers
                                 .get("range")
@@ -3579,6 +3580,17 @@ mod lifecycle_tests {
                             let (start, end) = value.split_once('-').unwrap();
                             let start = start.parse::<u64>().unwrap();
                             let end = end.parse::<u64>().unwrap().min(131071);
+                            if start >= 131072 {
+                                return Response::builder()
+                                    .status(416)
+                                    .header("Content-Range", "bytes */131072")
+                                    .body(axum::body::Body::empty())
+                                    .unwrap();
+                            }
+                            if start == 32768 {
+                                entered.send(()).unwrap();
+                                release_sibling.notified().await;
+                            }
                             if start == 65536 {
                                 let _pending = PendingHttp(released);
                                 entered.send(()).unwrap();
@@ -3588,10 +3600,9 @@ mod lifecycle_tests {
                                 .status(206)
                                 .header("Content-Type", "video/mp4")
                                 .header("Content-Range", format!("bytes {start}-{end}/131072"))
-                                .body(axum::body::Body::from(vec![
-                                    42u8;
-                                    (end - start + 1) as usize
-                                ]))
+                                .body(axum::body::Body::from(
+                                    (start..=end).map(|offset| (offset % 251) as u8).collect::<Vec<_>>(),
+                                ))
                                 .unwrap()
                         }
                     }),
@@ -3782,20 +3793,37 @@ mod lifecycle_tests {
         assert_eq!(registered_root.to_string(), root);
         assert_eq!(
             reader.read(registered_root, 0, Some(1)).await.unwrap().bytes,
-            vec![42]
+            vec![0]
         );
-        let read = |id: Uuid, offset: u64, length: u32| json!({"id":id,"type":"page_media_resource","action":"read","pageId":page,"sourceId":root,"resourceId":root,"readId":id,"offset":offset,"length":length});
-        send!(read(Uuid::new_v4(), 0, 65536));
+        let read = |id: Uuid, offset: u64, length: usize| json!({"id":id,"type":"page_media_resource","action":"read","pageId":page,"sourceId":root,"resourceId":root,"readId":id,"offset":offset,"length":length});
+        let check = |reply: Value, offset: u64, length: usize, eof: bool| {
+            use base64ct::{Base64, Encoding};
+            assert!(reply["error"].is_null(), "{reply}");
+            let result = &reply["result"];
+            let actual = Base64::decode_vec(result["bytesBase64"].as_str().unwrap()).unwrap();
+            let expected: Vec<_> = (offset..offset + length as u64).map(|offset| (offset % 251) as u8).collect();
+            assert_eq!(actual, expected);
+            assert_eq!(result["totalSize"], 131072);
+            assert_eq!(result["eof"], eof);
+            println!("App WebSocket/HTTP read at {offset}: {} source bytes, eof={eof}", actual.len());
+        };
+        send!(read(Uuid::new_v4(), 37, 65537));
         let full = receive!();
-        assert!(full["error"].is_null(), "{full}");
-        assert_eq!(full["result"]["bytesBase64"].as_str().unwrap().len(), 87384);
         assert!(full.to_string().len() < MAX_REQUEST_BYTES);
+        check(full, 37, 65537, false);
+        send!(read(Uuid::new_v4(), 65535, 65539));
+        check(receive!(), 65535, 65537, true);
+        send!(read(Uuid::new_v4(), 131072, 65537));
+        check(receive!(), 131072, 0, true);
         let pending = Uuid::new_v4();
-        send!(read(pending, 65536, 65536));
+        send!(read(pending, 65536, 65537));
         timeout(Duration::from_secs(3), slow.recv())
             .await
             .unwrap()
             .unwrap();
+        let sibling = Uuid::new_v4();
+        send!(read(sibling, 32768, 65537));
+        timeout(Duration::from_secs(3), slow.recv()).await.unwrap().unwrap();
         send!(
             json!({"id":"cancel","type":"page_media_resource","action":"cancel","pageId":page,"readId":pending})
         );
@@ -3808,6 +3836,11 @@ mod lifecycle_tests {
             .iter()
             .any(|v| v["id"] == pending.to_string() && v["error"] == "watch_read_cancelled"));
         timeout(Duration::from_secs(3), released_reads.recv()).await.unwrap().unwrap();
+        sibling_release.notify_one();
+        let surviving = receive!();
+        assert_eq!(surviving["id"], sibling.to_string());
+        check(surviving, 32768, 65537, false);
+        println!("App cancellation dropped its HTTP request while an in-flight sibling completed");
         send!(json!({"id":"stop-closed","type":"page_media_stop","pageId":Uuid::new_v4(),"candidateId":Uuid::new_v4()}));
         assert_eq!(receive!(), json!({"id":"stop-closed","error":"page_player_closed"}));
         send!(read(Uuid::new_v4(), 0, 1));
