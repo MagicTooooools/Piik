@@ -33,6 +33,10 @@ review line proposes for each is in [DESIGN.md](./DESIGN.md#beyond-the-hubs-the-
 | `tooltip.md` | `Tooltip` | 590 | Six jobs over one block of state; its own placement beside the shared one. |
 | `room-page.md` | `ChannelRoomPage` | 762 | The page's assembly: markup and derived values, and state that is mostly one switch each. |
 
+[BYTE-WINDOW.md](./BYTE-WINDOW.md) assesses what bounds byte delivery once
+the forwarding ceiling goes, with [`byte-window.md`](./byte-window.md) as
+its map of what each bound counts and holds, at `63cfd6c7`.
+
 ## What the six have in common
 
 Five of them are one object or one loop for each connection that holds the
