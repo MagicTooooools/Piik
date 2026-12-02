@@ -80,7 +80,17 @@ Three things are not yet one rule.
    and the current durable authority judges them as it judges any request.
    The App's kept capture is this rule already. The page takes the same
    rule: its own captures, its voice and the Watch it owns outlive its
-   session and are announced again, and so is what it was watching.
+   session and are announced again.
+   A viewer follows by its own memory and by nothing else. An id announced
+   again is new, since a writer that stayed up can still hold the old
+   record. So the owner's new share names the one it continues, in the
+   `predecessor` the room already projects, and a viewer's page follows
+   only where its own confirmed intent matches by kind, old id, room and
+   author. That intent is kept through the interruption and retired by
+   Unwatch, lost permission, leaving or a changed identity. The match comes
+   first: today's page follows a projected predecessor on the writer's
+   word, and an author's unchecked name must never ride that path. This
+   part is the primary line's correction of the first form.
 3. **What is never announced again.** The writer's place, which is appointed
    afresh. Another party's activity. What its owner stopped. What the
    durable record now refuses, which ends with that reason shown.

@@ -104,8 +104,8 @@ follow that pattern, with no new control.
 | --- | --- |
 | Nothing | The control as it is today: "Start sharing", filled |
 | One thing | The control as it is today for that share: its title, switch, settings and stop. After it, one entry: "Share another" |
-| Two or more, where rows fit (the dock) | One row for each share in the order they were started, each the same control bound to its id. After the last row: "Share another" |
-| Two or more, where rows do not fit (the bar, the rail, the minimal form, a phone) | The first share's control, then "+N" for the rest, which opens the same rows as a list with "Share another" as its last entry |
+| Two or more, where rows fit (the dock) | One row for each share, each the same control bound to its id. After the last row: "Share another" |
+| Two or more, where rows do not fit (the bar, the rail, the minimal form, a phone) | One count of the shares, which opens every row as a list, and "Share another" beside it. No share is shown in place as the first: a row then never changes its parent when a sibling starts or stops, and the bar stays one line. This is the primary line's form, taken over the first specification's "first share and +N" |
 
 - "Share another" opens the picker that "Start sharing" opens and starts a
   new share. It never replaces one.
@@ -122,7 +122,9 @@ follow that pattern, with no new control.
 
 **Names.** A tile's title is the share's title, else its source's name, else
 the word for its kind, as today. When two shares of one person in one room
-would show the same title, each takes its number in the order started. The
+would show the same title, each takes a number, and the rows stand in the
+order of the numbers: both come from one order of the shares' ids, which is
+the only order every party has. The
 dock's rows, the tiles, the stop's label "Stop sharing {title}", the ended
 notice and the connection selector all use that one title.
 
