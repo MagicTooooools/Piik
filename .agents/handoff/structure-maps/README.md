@@ -23,6 +23,16 @@ check it on the code before acting on it.
 | `native-transport.md` | `prototype/channel-native/src/peer/transport.rs` | 2,686 | 8 | `Engine::event`, 351 | |
 | `room.md` | `prototype/channel-core/src/room.rs` | 1,727 | 9 | `reconcile_with_pairs`, 235 | The production part is divided by function already. Its inline test module is 3,995 lines. |
 
+Four more maps, at `d7e141c2`, of the next longest functions. What the
+review line proposes for each is in [DESIGN.md](./DESIGN.md#beyond-the-hubs-the-next-longest-functions).
+
+| Map | Function | Lines | Read with it |
+| --- | --- | --- | --- |
+| `app-window.md` | `run_window` in `prototype/channel-server/src/app_windows.rs` | 566 | A native message loop with no await; its windows, page players and tray are types, and the prompt with its queue of permission requests is not. |
+| `conversation.md` | `ChannelConversation` | 664 | Seven jobs and 22 effects in one function. |
+| `tooltip.md` | `Tooltip` | 590 | Six jobs over one block of state; its own placement beside the shared one. |
+| `room-page.md` | `ChannelRoomPage` | 762 | The page's assembly: markup and derived values, and state that is mostly one switch each. |
+
 ## What the six have in common
 
 Five of them are one object or one loop for each connection that holds the
