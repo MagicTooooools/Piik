@@ -41,6 +41,10 @@ its map of what each bound counts and holds, at `63cfd6c7`.
 with every witness, with [`site-loss.md`](./site-loss.md) as its map of what
 the code does in each kind of loss, at `63cfd6c7`.
 
+[CODEC-OPERATION.md](./CODEC-OPERATION.md) is a design for moving a running
+share to another format and for the numbers that bound a picture's size,
+with [`codec-path.md`](./codec-path.md) as its map, at `90f9a7dc`.
+
 ## What the six have in common
 
 Five of them are one object or one loop for each connection that holds the
