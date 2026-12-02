@@ -419,7 +419,7 @@ struct Range {
 }
 struct Exact {
     end: u64,
-    prefix: Option<ByteReply>,
+    bytes: Vec<u8>,
 }
 struct Held {
     key: ByteKey,
@@ -918,7 +918,7 @@ impl Engine {
         consumer: Consumer,
     ) -> Vec<ByteEffect> {
         let exact = match consumer {
-            Consumer::Local(_) => length.map(|n| Exact { end: offset + n as u64, prefix: None }),
+            Consumer::Local(_) => length.map(|n| Exact { end: offset + n as u64, bytes: Vec::new() }),
             Consumer::Peer(..) => None,
         };
         let Some(extent) = self.queue_part(key, offset, length, consumer, exact) else {
@@ -1037,7 +1037,7 @@ impl Engine {
         let (key, offset, _) = extent;
         if range.consumers.len() == 1 {
             if let Some((Consumer::Local(request_id), exact)) = range.consumers.first_key_value() {
-                if exact.as_ref().is_none_or(|read| read.prefix.is_none()
+                if exact.as_ref().is_none_or(|read| read.bytes.is_empty()
                     && (reply.eof || *offset + reply.bytes.len() as u64 == read.end)) {
                     let mut effects = vec![ByteEffect::Received { request_id: *request_id, result: reply }];
                     effects.extend(self.dispatch_waiting());
@@ -1050,25 +1050,24 @@ impl Engine {
         for (consumer, exact) in range.consumers {
             match consumer {
                 Consumer::Local(request_id) => {
-                    let next = *offset + reply.bytes.len() as u64;
-                    let mut result = (*reply).clone();
-                    if let Some(mut exact) = exact {
-                        if let Some(mut prefix) = exact.prefix.take() {
-                            if prefix.total_size != result.total_size || prefix.media_type != result.media_type {
-                                effects.push(ByteEffect::Failed { request_id, code: "invalid_response".into() });
-                                continue;
-                            }
-                            prefix.bytes.append(&mut result.bytes);
-                            prefix.eof = result.eof;
-                            result = prefix;
-                        }
-                        if next < exact.end && !result.eof {
+                    let bytes = if let Some(mut exact) = exact {
+                        exact.bytes.extend_from_slice(&reply.bytes);
+                        let next = *offset + reply.bytes.len() as u64;
+                        if next < exact.end && !reply.eof {
                             let remaining = (exact.end - next) as usize;
-                            exact.prefix = Some(result);
                             self.queue_part(key.clone(), next, Some(remaining), consumer, Some(exact));
                             continue;
                         }
-                    }
+                        exact.bytes
+                    } else {
+                        reply.bytes.clone()
+                    };
+                    let result = ByteReply {
+                        bytes,
+                        media_type: reply.media_type.clone(),
+                        total_size: reply.total_size,
+                        eof: reply.eof,
+                    };
                     effects.push(ByteEffect::Received { request_id, result });
                 }
                 Consumer::Peer(peer, request_id) => {

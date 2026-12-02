@@ -1448,8 +1448,17 @@ fn local_exact_and_peer_prefix_share_a_read_but_only_local_continues() {
     let [(tail, offset, 3)] = reads(&effects)[..] else { panic!("local tail") };
     assert_eq!(offset, RANGE_BYTES as u64);
     origin.control(id(2), cancel(id(30)));
-    let complete = origin.read_result(tail, reply(vec![2; 3], None, true));
-    assert_eq!(received(&complete)[0].1.bytes.len(), RANGE_BYTES + 3);
+    let total = (RANGE_BYTES + 3) as u64;
+    let mut tail_reply = reply(vec![2; 3], Some(total), true);
+    tail_reply.media_type = Some("VIDEO/MP4".into());
+    let complete = origin.read_result(tail, tail_reply);
+    let results = received(&complete);
+    let [(request, result)] = &results[..] else { panic!("local exact read did not complete") };
+    assert_eq!(*request, id(40));
+    assert_eq!(result.total_size, Some(total));
+    assert_eq!(result.media_type.as_deref(), Some("VIDEO/MP4"));
+    assert!(result.eof);
+    assert_eq!(result.bytes, [vec![1; RANGE_BYTES], vec![2; 3]].concat());
     assert!(frames(&complete, id(2)).is_empty());
 }
 
