@@ -37,6 +37,10 @@ review line proposes for each is in [DESIGN.md](./DESIGN.md#beyond-the-hubs-the-
 the forwarding ceiling goes, with [`byte-bounds.md`](./byte-bounds.md) as
 its map of what each bound counts and holds, at `63cfd6c7`.
 
+[SITE-RECOVERY.md](./SITE-RECOVERY.md) is a design for the loss of the site
+with every witness, with [`site-loss.md`](./site-loss.md) as its map of what
+the code does in each kind of loss, at `63cfd6c7`.
+
 ## What the six have in common
 
 Five of them are one object or one loop for each connection that holds the
