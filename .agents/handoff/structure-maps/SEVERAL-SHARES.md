@@ -88,23 +88,70 @@ Each step leaves one share behaving as today.
 Steps 1 and 2 cannot be reached by a person until 3 and 4 exist, so they can
 land first.
 
-## The interface
+## The interface, specified
 
-- **With no share**, the control is what it is today: "Start sharing", the
-  picker, the preview.
-- **With one**, the control is also what it is today, switch and stop, and
-  its menu gains one entry: "Share another".
-- **With two or more**, the control shows how many are live and opens a list
-  of them. A row has the kind's icon, the share's title, "Switch source" and
-  "Stop". "Share another" is the list's last entry. There is no stop for all
-  of them.
-- **A tile's title** is the share's title or its source's name, as now. Two
-  shares of one person whose titles would be equal get a number.
-- **System sound** is offered on a new share when none of the person's
-  shares carries it. Otherwise the picker says which share has it.
-- The people list and the room list keep one sharing mark for a person, with
-  the count where the room list already counts.
-- The connection selector names a share by its person and its title.
+It reuses what exists. `ChannelShareControl` already acts on one share when
+it is given a publication or an activity id, and a tile already has its own
+stop. The pattern for "several of mine" also exists: for voice in several
+rooms the owner chose one row for each, each with its own controls, and a
+"+N" that opens the list where there is no room for rows. Several shares
+follow that pattern, with no new control.
+
+**My controls, in the dock and the bar** (`ChannelPage.tsx`, the
+`c3-living-actions` group, which holds one share control today):
+
+| What I share in this room | What the group shows |
+| --- | --- |
+| Nothing | The control as it is today: "Start sharing", filled |
+| One thing | The control as it is today for that share: its title, switch, settings and stop. After it, one entry: "Share another" |
+| Two or more, where rows fit (the dock) | One row for each share in the order they were started, each the same control bound to its id. After the last row: "Share another" |
+| Two or more, where rows do not fit (the bar, the rail, the minimal form, a phone) | The first share's control, then "+N" for the rest, which opens the same rows as a list with "Share another" as its last entry |
+
+- "Share another" opens the picker that "Start sharing" opens and starts a
+  new share. It never replaces one.
+- "Switch source" on a row changes that share and names it as the one it
+  replaces. Nothing else on the page changes a share's source.
+- "Stop" on a row stops that share. There is no control that stops all.
+- A share that is being prepared is a row from the moment it is chosen, with
+  the cancel the control has today.
+- "Start sharing" is the filled control when nothing is shared, as the
+  owner decided. With a share live, "Share another" takes the weight of a
+  secondary action.
+- A row's settings are that share's: its quality, its sound, its
+  commentary, its direct limit.
+
+**Names.** A tile's title is the share's title, else its source's name, else
+the word for its kind, as today. When two shares of one person in one room
+would show the same title, each takes its number in the order started. The
+dock's rows, the tiles, the stop's label "Stop sharing {title}", the ended
+notice and the connection selector all use that one title.
+
+**Sound, in the picker.**
+
+| The source chosen | What the picker offers |
+| --- | --- |
+| A window, where the platform can scope sound to its application | "Share this application's sound" |
+| A whole screen | "Share what this computer plays", unless another of my shares from this page or its App in this room carries it. Then one line says which share has it, and there is nothing to switch on |
+| A browser tab | The tab's sound, as the browser's own picker offers it |
+| An external input, a page player | Their own sound, as today |
+
+The picker makes no claim about two scopes that overlap.
+
+**Elsewhere.**
+
+- The people list and the room list keep one mark for a person who shares,
+  and the room list's count counts shares as it does now.
+- "The first owned screen" goes from `ChannelPage.tsx` and from the stop
+  fallback in `session.ts`: every action carries the share's id.
+- A share that cannot start for want of an encoder says so on its own row,
+  with the reason the control shows today. Nothing counts shares.
+
+**What I check when it is rendered**, by the interface checks: every form
+(full, rail, minimal, phone) reaches every row's switch, settings and stop;
+a row keeps its place when another starts or stops; rows wrap as whole
+rows; Tab follows what is seen; the list opened from "+N" stays inside the
+window. With two shares and long titles, at 1680, 1360, 900, 720, 390, 360
+and 320 wide, in both themes.
 
 ## Left out, and said
 
