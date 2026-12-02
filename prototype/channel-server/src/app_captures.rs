@@ -5,6 +5,133 @@ use piik_channel_native::{
     session::{CommitCapture, EditCapture, PrepareCapture, PublishCaptureSettings, TransferSource},
 };
 
+type StartCompletion = (String, Uuid, AbortHandle, Result<CaptureResult>);
+
+#[derive(Default)]
+pub(super) struct PageCaptures {
+    starts: FuturesUnordered<BoxFuture<'static, StartCompletion>>,
+    pub(super) publications: BTreeMap<Uuid, Capture>,
+}
+
+impl PageCaptures {
+    pub(super) async fn next(&mut self) -> Option<StartCompletion> {
+        self.starts.next().await
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        id: &str,
+        publication_id: Uuid,
+        room_id: String,
+        options: CaptureOptions,
+        audio_settings: SourceAudioSettings,
+        commands: &mpsc::Sender<HostCommand>,
+        picker: Option<&mpsc::Sender<Value>>,
+    ) -> Result<()> {
+        let capture = self.publications.entry(publication_id).or_default();
+        let (cancel, registration) = capture.prepare(SourceKind::Capture, audio_settings)?;
+        let replaces = capture.source().map(SourceLease::producer_id);
+        let id = id.to_owned();
+        let picker = picker.cloned();
+        let commands = commands.clone();
+        self.starts.push(
+            async move {
+                let result = Abortable::new(
+                    prepare_capture(
+                        &commands,
+                        publication_id,
+                        room_id,
+                        options,
+                        replaces,
+                        picker.as_ref().map(|events| (events, id.as_str())),
+                    ),
+                    registration,
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("capture_cancelled")));
+                (id, publication_id, cancel, result)
+            }
+            .boxed(),
+        );
+        Ok(())
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        id: &str,
+        publication_id: Uuid,
+        capture_id: Uuid,
+        lifetime: CaptureLifetime,
+        commands: &mpsc::Sender<HostCommand>,
+    ) -> Result<()> {
+        let capture = self
+            .publications
+            .get_mut(&publication_id)
+            .ok_or_else(|| anyhow!("capture_unavailable"))?;
+        let pending = capture
+            .pending
+            .as_mut()
+            .ok_or_else(|| anyhow!("capture_unavailable"))?;
+        let replacing = capture.active.is_some();
+        let lease =
+            match std::mem::replace(&mut pending.phase, CapturePhase::Committing(capture_id)) {
+                CapturePhase::Prepared(lease)
+                    if lease.id() == capture_id && !lease.is_stopped() =>
+                {
+                    lease
+                }
+                phase => {
+                    pending.phase = phase;
+                    bail!("capture_unavailable");
+                }
+            };
+        let (cancel, registration) = AbortHandle::new_pair();
+        pending.request.abort();
+        pending.request = cancel.clone();
+        let id = id.to_owned();
+        let commands = commands.clone();
+        self.starts.push(
+            async move {
+                let result = Abortable::new(
+                    commit_capture(&commands, lease, replacing, lifetime),
+                    registration,
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("capture_cancelled")))
+                .map(CaptureResult::Committed);
+                (id, publication_id, cancel, result)
+            }
+            .boxed(),
+        );
+        Ok(())
+    }
+
+    pub(super) fn install_prepared(
+        &mut self,
+        publication_id: Uuid,
+        mut lease: CaptureLease,
+        codec: VideoCodec,
+    ) -> Result<Value> {
+        let capture = self
+            .publications
+            .get_mut(&publication_id)
+            .expect("a live capture request owns its slot");
+        let value = json!({"captureId":lease.id,"sessionId":lease.session_id,"codec":codec});
+        if let Some(audio) = lease.audio.take() {
+            capture.audio = Some(audio);
+        }
+        if let Some(audio) = &capture.audio {
+            audio.configure(capture.audio_settings)?;
+        }
+        let pending = capture
+            .pending
+            .as_mut()
+            .expect("a live capture request owns its pending slot");
+        pending.phase = CapturePhase::Prepared(SourceLease::Capture(lease));
+        Ok(value)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Capture {
     pub(super) active: Option<SourceLease>,
@@ -176,21 +303,6 @@ impl Capture {
         self.audio_settings = settings;
         Ok(())
     }
-
-    pub(super) fn install_prepared(&mut self, mut lease: CaptureLease) -> Result<()> {
-        if let Some(audio) = lease.audio.take() {
-            self.audio = Some(audio);
-        }
-        if let Some(audio) = &self.audio {
-            audio.configure(self.audio_settings)?;
-        }
-        let pending = self
-            .pending
-            .as_mut()
-            .expect("a live capture request owns its pending slot");
-        pending.phase = CapturePhase::Prepared(SourceLease::Capture(lease));
-        Ok(())
-    }
 }
 
 impl Drop for PendingCapture {
@@ -261,7 +373,7 @@ pub(super) async fn prepare_capture(
     })
 }
 
-pub(super) async fn commit_capture(
+async fn commit_capture(
     commands: &mpsc::Sender<HostCommand>,
     mut lease: SourceLease,
     replacing: bool,
