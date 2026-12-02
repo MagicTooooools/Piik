@@ -82,11 +82,13 @@ routers ... have a surprisingly low limit on active sessions".
    open at one moment; nothing bounds pools over a mapping's lifetime, and
    none is proposed.
 
-## Proposed
+## Proposed, and taken
 
 The pool's priming is spaced at 5 ms, with RFC 8445's sentence as the
 constant's source. The search, the replies and the regular case stay as
-they are.
+they are. The primary line took it in `e999917a` and went further: each
+wait is counted from the send that completed, so the constant is a least
+interval and no longer a mean.
 
 On evidence. A count of external tuples on one NAT can show 2 ms losing
 mappings there. It cannot show 2 ms safe on another NAT. The working group's
