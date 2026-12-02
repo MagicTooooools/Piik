@@ -202,18 +202,21 @@ them. The effects that reset state on a change of conversation then have
 nothing to do. What crosses between the two is small and is named: reply to
 a row, edit a row, and follow the latest after a send.
 
-**The tooltip.** Two questions, in this order. First, which browsers are
-supported: the reduction pass recorded that the floor is unstated, and the
-popover polyfill, the fallback without `requestVideoFrameCallback` and this
-component's placement all hang on it. The Popover API is Baseline "Newly
-available" since January 2025, and CSS anchor positioning, which places
-beside an anchor, flips on overflow and hides with a clipped anchor, became
-so in January 2026 by the accounts read; Vite's default target is Baseline
-Widely Available, thirty months behind. Under that floor the placement
-stays in script for now, and the second question is the one that remains:
+**The tooltip and the browsers.** The page is written for current browsers
+with one check at the door and no second path for an older one. The code
+already stands there: it calls `AbortSignal.any()` in 31 places with no
+fallback (Chrome 116, Firefox 124, Safari 17.4), while the popover polyfill
+serves browsers without `popover` (before Chrome 114, Firefox 125, Safari
+17), so the one browser the polyfill makes whole is Firefox 124. Proposed:
+what the page needs is tested once before it loads, a browser that fails
+meets the startup failure screen, and the polyfill and the fallback without
+`requestVideoFrameCallback` go. For the tooltip that leaves one question:
 two implementations of placing a popover beside its anchor inside the
 surface are one function with the tooltip's caret and its neighbours as
-inputs, or the reason they are two is written.
+inputs, or the reason they are two is written. CSS anchor positioning,
+which places beside an anchor, flips on overflow and hides with a clipped
+anchor, would replace both whole when every current engine has it; by the
+accounts read that is Safari from 26 and Firefox from 147.
 
 ## What the seams keep for extension
 
