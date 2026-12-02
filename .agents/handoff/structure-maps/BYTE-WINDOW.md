@@ -1,102 +1,114 @@
-## 1. The roles
+# The byte window once the forwarding ceiling goes
 
-An extent is identified by **resource key, offset and normalized length**. The room plan names the supplier. Each hop assigns its own supplier request ID. A reply crosses the relay only after the relay has received the whole extent. `core/byte_delivery.rs:128,145,397,406,807,980,1034`
+An assessment from the review line, asked for when the ceiling of twenty on
+forwarding settings was found to be an input policy. `MAX_RANGES` is that
+ceiling times `READ_WINDOW`, 320, and `CONTROL_QUEUE` is four times it. With
+the ceiling gone, what should bound the engine, counted in what, and from
+what source? [`byte-bounds.md`](./byte-bounds.md) is the map of what each
+bound counts and holds today, at `63cfd6c7`. Nothing here was measured.
 
-In citations, `core/`, `native/`, `app/` and `wasm/` denote the `src/` directories of `prototype/channel-{core,native,server,browser}` respectively. `page/` denotes `src/client/channel/`.
+## What the engine already is
 
-| Role | Structure | What it holds | Created when | Released or handed on when | Source |
-|---|---|---|---|---|---|
-| File reader | `ByteDelivery.downloads[FileKey]`, `Download.extents[offset]` | Write offset, hash, admission flag. A `Requested` slot holds an ID. A `Received` slot owns one completed extent, ordinarily ≤64 KiB. `writing` holds only its length. | The page creates a writable sink, then starts the download. An admitted plan lets `advance` fill its slots. | The next in-order slot moves into `Write`. Matching `written` advances the offset. Completion, failure or cancellation removes the download. | `page/attachments.ts:624,643` · `core/byte_delivery.rs:1137,1250,1270,1318,1384,1410` |
-| Watch reader | Page `reads` map, read promise, player window | ID and completion callback until settlement. The resolved promise or loader then owns the returned typed-array bytes. | `readWatchBytes` opens a local core read. | `received` or `failed` deletes the callback. Abort cancels the local ID. The player owns consumption after resolution. | `page/watch-bytes.ts:14,23,29` · `page/byte-delivery.ts:79,87,189` · `page/watch-read-windows.ts:18,32` |
-| Reader and relay receiving from upstream | `Engine.ranges[Extent]`, `Range.partial` | Consumer IDs, supplier ID, opening order. Once frames arrive, one growing `ByteReply` plus its declared length, shared for the extent. | First admitted request opens the range. The first valid frame starts the partial. | Complete reply moves to `deliver`. Invalid response fails the range. Losing or changing supplier discards the partial. | `core/byte_delivery.rs:413,645,766,795,807,897,932,1034` |
-| Local finite reader | `Range.consumers[Local(id)] → Exact` | End offset and a private byte vector. It can contain earlier prefixes while the next piece waits. Peer consumers carry no `Exact`. | A local finite read opens, including when its original length exceeds 64 KiB. | Returns bytes at requested end or EOF, or drops them on cancellation/failure. A sole local consumer can take the reply vector directly. | `core/byte_delivery.rs:421,921,1039,1053,1096,1121` |
-| Relay or origin receiving a pull | `Engine.held[(peer,id)]`, then `Range.consumers[Peer(peer,id)]` | Held key, offset and length only. An admitted consumer contributes an ID to the range. | A paired peer's valid pull arrives before its plan, or joins/opens an admitted extent immediately. | Held pull opens on admission, or retires on cancellation, loss of pair/lane or loss of a previously held grant. Active consumer retires on answer, cancellation or withdrawal. | `core/byte_delivery.rs:425,584,624,664,695,712,725,894` |
-| File origin | Page `File` slice, then core `ByteReply` | Existing held file plus a fresh `Uint8Array` of the requested slice, at most 64 KiB per ordinary read. | Local `Read` effect from the origin's engine. | Page calls WASM `read_result`. The slice operation cannot be aborted. A retired request's late result is ignored. Native has no file holder or download sink. | `page/attachments.ts:651,656` · `page/byte-delivery.ts:177,187` · `wasm/lib.rs:609` · `core/byte_delivery.rs:848` · `native/byte_delivery.rs:286,297` |
-| Watch origin | Native `reads[id]` task, registered App `Reader`, `Input::Read` | Task handle and resource ID. The reader constructs a whole `ReadResult` in memory. An HTTP file read accumulates chunks. A memory or playlist read copies the selected bytes. | Native receives `Read` and resolves the registered source reader. | Task submits its result to the actor. The actor removes the handle and delivers or fails the range. Last-consumer cancellation aborts the task. | `native/byte_delivery.rs:119,211,261,292` · `app/app_page/reader.rs:18,246,265,341,403` |
-| Origin and relay sending downstream | `Arc<ByteReply>`, per-consumer `OutgoingReply` and `ReplyFrames`, `Engine.sending` | One immutable payload for peer fanout, a separate ID/offset/cursor per reply, and a **weak** entry in the engine. Each iterator step materializes one frame. | `deliver` removes the completed range and hands cursors to the pair writers. | Writer finishes, drops the request/scope, or retires the lane. Last strong owner releases the payload. Dead weak entries are pruned on update or new pull. | `core/byte_delivery.rs:288,320,515,581,700,1049,1074` · `native/data.rs:157,202,237` · `page/byte-delivery.ts:171` |
-| File reader writing | WASM `Write` payload, page `Sink.tail`, `FileSystemWritableFileStream` | One in-order extent at the sink. WASM passes the bytes as a typed array and the effect metadata as JSON. | Core hashes the next extent and moves it out of the slot. | The page awaits the actual positioned write before calling `written`. A storage failure stops the sink and cancels the download. | `core/byte_delivery.rs:1384` · `wasm/lib.rs:529` · `wasm/delivery-effects.js:1` · `page/attachments.ts:669,678,715,730` |
+It is the flow control HTTP/2 and QUIC use, and it has their two levels.
 
-## 2. Each bound
+- **A download's window.** A reader keeps sixteen extents on request or
+  received and not yet written, 1 MiB, and a slot comes back only when the
+  sink has written. That is credit given by the receiver.
+  [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html), 5.2.1: "Receivers
+  advertise how many octets they are prepared to receive on a stream and for
+  the entire connection. This is a credit-based scheme."
+- **A pair's window.** `MAX_RANGES` is tested twice, and the two tests are
+  one window seen from its two ends. Toward one supplier an endpoint keeps
+  at most 320 extents in flight, and the rest wait in the order they were
+  opened. From one peer an endpoint accepts at most 320 open requests, and
+  answers `busy` to the next.
+- **Hop by hop.** A relay receives an extent whole and then sends it on, and
+  each pair has its own count. The same section: "Flow control is specific
+  to a connection. HTTP/2 flow control operates between the endpoints of a
+  single hop and not over the entire end-to-end path."
+- **Controls are outside it.** The pulls, cancels and errors travel on their
+  own lane with their own queue. The same section: "only DATA frames are
+  subject to flow control ... This ensures that important control frames are
+  not blocked by flow control."
 
-| Bound and scope | What is tested | What happens at the boundary, including the other side | Source |
-|---|---|---|---|
-| `READ_WINDOW = 16`, one file download | `extents.len() + 1` if a write is outstanding, otherwise `extents.len()`. Includes requested, waiting-for-supplier and received slots. | At 16 the reader issues no further pull for this file. Receiving a reply alone frees no slot. A matching write acknowledgement permits refill. The supplier receives no pause message. | `core/byte_delivery.rs:29,1270,1318,1406` |
-| `read_window() = 16`, one Watch player/reader wrapper | `active < 16`. Additional calls wait in insertion order. Active credit returns when the read settles. Separately, each `readWatchWindows` iterator keeps up to 16 adjacent promises. | The next waiting call starts when an active read ends. Reader-owned deadlines include queue time and report `watch_media_timeout`. Player-owned calls use player cancellation/deadlines. Iterator exit aborts its outstanding work. | `wasm/lib.rs:445` · `page/watch-resource.ts:23,31,42,46` · `page/watch-read-windows.ts:15,29` · `page/watch-hls-loader.ts:24` · `page/watch-dash-loader.ts:19` |
-| `MAX_RANGES = 320`, **incoming**, one downstream peer across files, Watch resources and rooms | After validation, normalization, duplicate handling and weak-entry pruning, `requests_of(peer)` adds that peer's consumer entries, held pulls and still-owned sending cursors. | At 320 the next new pull gets `busy` if the peer has the room grant. Without that grant there is no answer. An unpaired peer is dropped earlier. A matching upstream `busy` ends that range for all its consumers. | `core/byte_delivery.rs:32,535,561,684,695,706,740,752,1096` |
-| `MAX_RANGES = 320`, **outgoing**, one supplier at this endpoint | Counts distinct ranges with `Supplier::Peer(that_peer, id)` or, separately, `Supplier::Local(id)`. All local origin resources share one local bucket. Waiting ranges and delivered cursors consume no outgoing slot. | At 320 the range stays `Waiting`. No pull or local read starts and nobody receives `busy` from this check. Waiting ranges are reconsidered in opening order when supply ends or becomes available. | `core/byte_delivery.rs:546,951,968,975,1007,1084,1130` |
-| `RANGE_BYTES = 65,536`, one finite supply operation | Positive, non-overflowing length. Peer pulls are clamped. Local exact reads are split into successive pieces. Local fixed-file reads are shortened to remaining file size. | An oversized valid finite pull can receive a prefix. The local exact reader joins positive prefixes to its requested end or EOF. Invalid extent gives `invalid_range`. An invalid reply gives `invalid_response`. Offset zero with null length requests a whole Watch playlist. | `core/byte_delivery.rs:24,353,369,691,697,934,962,1053` |
-| `FRAME_BYTES = 16,384`, one emitted bulk message including header | Two header-length bytes, JSON header and payload must fit. The largest offset's header must leave room for payload when nonempty. | Writer splits a reply across messages. An unframeable reply gives that peer `source_failed`. Receive decoding has no equivalent 16 KiB check. Malformed framing is dropped by the adapters. A decodable but inconsistent reply fails its matching range. | `core/byte_delivery.rs:18,302,323,338,792,1075` · `native/byte_delivery.rs:201` · `page/transport.ts:343` · `page/byte-delivery.ts:143` |
-| `CONTROL_FRAME_BYTES = 32,768`, one encoded control | UTF-8 encoded control length, on encode and decode. | Oversized control is rejected. The page filters oversized incoming text and Native ignores failed decodes. The other endpoint receives no valid control. On Native a standing-lane pull that fails encoding follows the same `busy` path as failed enqueue. | `core/conversation.rs:16,97,109` · `page/transport.ts:350,1077` · `native/peer.rs:2673` · `native/byte_delivery.rs:225` |
-| `CONTROL_QUEUE = 1,280`, one pair's outgoing control lane, per direction | Native bounded FIFO capacity. Page `pending.size` before enqueue. Units are messages, including pulls, cancels and errors. Bulk cursors have separate queues. | Full Native FIFO rejects `try_send`. Full page queue rejects with `data_channel_busy`. A failed pull ends its range with `busy`. A failed error or cancel is discarded, so the far end gets no such notification. A closed lane instead follows peer-loss handling. | `core/conversation.rs:13` · `native/data.rs:183,301` · `native/byte_delivery.rs:225` · `wasm/lib.rs:450` · `page/transport.ts:1080` · `page/byte-delivery.ts:154,164` |
-| Page send buffer, per control or bulk `RTCDataChannel` | Drain requires `bufferedAmount + size ≤ 65,536`. A cursor reserves 16,384 for this comparison even if its next frame is shorter. Low threshold is 32,768. | Stops draining above the admission threshold. Open or `bufferedamountlow` resumes it. Unfinished cursors rotate to the back. A close rejects pending sends. There is no separate numeric page bulk-queue length check. | `page/transport.ts:20,303,1069,1077,1097,1122` |
-| Native SCTP writer, one physical peer's RTC configuration | Configures SCTP max buffered amount to 2 MiB. For control/bulk the writer calls `channel.write`. Only the separate input lane explicitly compares `buffered_amount() + len` with 8,192. | `write == false` retains the current message and waits for a low notification before retry. Low threshold is zero. A current reportable write error clears the writer queue and reports lane failure. | `native/peer/transport.rs:975,1830,2386,2407` · `native/data.rs:422,464` |
-| Native receive handoff, 25 MiB per physical peer across reliable lanes | Each queued data event charges vector **capacity** plus `sizeof(QueuedChannelEvent) + 2 × sizeof(usize)`. Open/close events have independent admission. | Failure to reserve drops that event and flags overflow. The driver fails room data on an established pair, unbinds/closes control and bulk and reports loss. Before establishment it fails the pair. Polling an event releases its permit. | `native/peer/transport.rs:324,344,1103,1806,2390` · `native/peer.rs:2753,2832` |
-| Native delivery actor, 128 messages per session | Shared mailbox for chunks, controls, completed local reads and lifecycle work. | Senders await capacity. A lane poller waits with its message, or a completed read task waits with its result. This bounds the queue itself. | `native/byte_delivery.rs:35,53,73,112,211,273` · `native/peer.rs:2661,2684` |
-| Native shared transport runtime | 64 commands and 256 incoming UDP datagrams per runtime. A data write goes through the command queue. The socket reader uses a 65,536-byte scratch buffer. | Command submission and datagram handoff await space. These queues also serve traffic outside byte delivery. | `native/peer/transport.rs:518,530,1181,1203,1212,1299,1817` |
-| Watch adapter resource sizes | HLS binary load and DASH media load check 60,000,000 bytes per selected response. DASH manifest checks 1 MiB. MP4 checks parser/sample and append bytes against 60,000,000 and waits on forward playback buffer at 30 seconds. | Oversized loader allocation gives `watch_resource_limit`. App DASH manifest acquisition checks declared and accumulated bytes and can give `watch_manifest_limit`. Atomic HLS playlist acquisition has no corresponding byte check at those sites. | `core/wire.rs:17` · `page/watch-hls-loader.ts:91,105` · `page/watch-dash-loader.ts:100` · `page/watch-mp4-media.ts:9,147,153,199` · `app/app_page/reader.rs:412` |
+The reason for both levels is the one
+[RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html) section 4 gives:
+"Receivers need to limit the amount of data that they are required to
+buffer, in order to prevent a fast sender from overwhelming them or a
+malicious sender from consuming a large amount of memory. To enable a
+receiver to limit memory commitments for a connection, streams are flow
+controlled both individually and across a connection as a whole."
 
-A file receiving `busy` ends that download, cancels its other outstanding reads and reports `file_transfer_busy`. A Watch read rejects with `watch_read_busy`. HLS presents 503 to its load/retry policy. DASH maps it to a recoverable HTTP-status error. There is no core retry of a `busy` reply. `core/byte_delivery.rs:752,1088,1324,1337` · `page/attachments.ts:54,709` · `page/watch-bytes.ts:7,29` · `page/watch-hls-loader.ts:12,47` · `page/watch-dash-loader.ts:55`
+## What the ceiling of twenty gave it
 
-## 3. Memory
+A size and nothing else. 320 is twenty full windows, so a relay with twenty
+children each on one download never waited toward its supplier. The ceiling
+was never a bound on an endpoint's memory: with twenty children and an
+upstream the map's envelope is already 20 MiB toward each child and 20 MiB
+from the upstream, and no test or path relies on that sum.
 
-The arithmetic below counts **payload or encoded message bytes**. `N` is the number of physical peers, `D` the number of local file downloads. Ordinary finite extents are at most 64 KiB. The structures represent successive stages, and some share the same allocation. `core/byte_delivery.rs:22,288,413,1034,1137`
+So nothing breaks when the ceiling goes. What changes is what the number
+means once more than twenty readers stand behind one pair: their extra
+extents wait at the outgoing test, and the throughput of that pair is
+shared. A download's own ceiling stays 1 MiB for each round trip.
 
-| Owner | One pair, download or operation | Whole endpoint | Source |
-|---|---|---|---|
-| Held pulls and peer consumers | Up to 320 open peer requests in aggregate across held, consuming and sending states. Held pulls and peer consumer entries own metadata. | Up to `320N` peer request positions with ordinary distinct request IDs. Local reads and waiting local descriptors have no corresponding aggregate admission check. | `core/byte_delivery.rs:400,425,535,700,819,932` |
-| Inbound partial replies | Up to 320 distinct ordinary supplies from one upstream. `320 × 64 KiB = 20 MiB` payload envelope. A still-incomplete 64 KiB reply has at most 65,535 payload bytes. | Up to `20N MiB` ordinary inbound extent payload across N upstream buckets. Atomic playlists use their declared whole length. | `core/byte_delivery.rs:369,546,788,807,975` |
-| Origin reads | Up to 320 active local supply operations, even if requests came from many peers. At ordinary full length their result payloads total at most 20 MiB for that bucket. | **One** 20 MiB ordinary local-supply envelope. App HTTP chunks, cached source bytes, rewritten snapshots and page file operations completing after cancellation are separate allocations. | `core/byte_delivery.rs:546,975` · `native/byte_delivery.rs:273` · `app/app_page/reader.rs:55,341,445` · `page/byte-delivery.ts:182,187` |
-| Bulk reply writers | At most 320 ordinary distinct full replies charged to one downstream peer with ordinary IDs, or 20 MiB of payload. Native retains a pending deque and one active cursor. The page retains WASM handles. Each step allocates ≤16 KiB of frame data. | Up to `20N MiB` if the replies all have distinct bodies. Simultaneous peer fanout of one body shares its allocation. Native also clones the current frame into the write call. | `core/byte_delivery.rs:288,323,535,1074` · `native/data.rs:128,202,431` · `wasm/lib.rs:521` · `page/byte-delivery.ts:171` |
-| File slots and sink | `16 × 64 KiB = 1 MiB` per download. During one stalled full-size write, the sink owns 64 KiB and up to 15 completed slots own 960 KiB. Requested slots can instead have partial bytes upstream or in the receive engine. | Up to `D MiB` of ordinary file-window payload. `downloads` is keyed by file, with no endpoint-wide count in `start_download`. Completed sink data is in a writable file. | `core/byte_delivery.rs:1142,1160,1250,1384,1410` · `page/attachments.ts:632,669,686` |
-| Local exact reads | Each finite consumer can accumulate up to its **original requested length**, including across many 64 KiB pieces. A continuation can retain its prefix while waiting for a supplier slot. | No total byte cap from 320. Several local consumers can own separate accumulated copies. WASM rejects lengths that cannot round-trip through the target `usize`. | `core/byte_delivery.rs:421,921,1039,1053` · `wasm/lib.rs:592` |
-| Watch prefetch and loader | One ordinary iterator can retain 16 prefetched extents, 1 MiB, **plus the yielded extent**, up to 64 KiB, because refill precedes `yield`. A loader's destination array is additional. The service worker instead fills on stream `pull`, with high-water mark zero. | Per iterator/fetch and per load. Player active-read credit returns on resolution, so it does not bound already-resolved arrays across simultaneous loads. A whole HLS snapshot can exceed 1 MiB independently of prefetch. | `page/watch-read-windows.ts:13,29` · `page/watch-resource.ts:42,139` · `public/watch-media-worker.js:61,74` · `page/watch-hls-loader.ts:94,108` · `page/watch-dash-loader.ts:105` |
-| Controls and channel buffering | `1,280 × 32 KiB = 40 MiB` maximum encoded content in a full control queue. Native can also hold one dequeued control, ≤32 KiB. Page pending strings have runtime-dependent storage. Page channel buffering allows 64 KiB per delivery lane, or 128 KiB for both. | Encoded queue envelope `40N MiB`, plus writer/channel storage. Native configures `2N MiB` across N peer SCTP configurations and charges at most `25N MiB` to reliable receive handoffs. | `core/conversation.rs:13,104` · `native/data.rs:183,389` · `native/peer/transport.rs:324,975` · `page/transport.ts:1077,1101` |
-| Native shared queues | Actor mailbox full of ordinary frames gives `128 × 16 KiB = 2 MiB`. Full of ordinary read results gives `128 × 64 KiB = 8 MiB`. Those results still belong to outstanding local supplies until processed. | One mailbox per session. An oversized incoming transport message or a whole playlist changes that calculation. Runtime UDP queue has a `256 × 65,536 = 16 MiB` payload envelope for datagrams from the shown socket reader. | `native/byte_delivery.rs:35,53,76,211,278` · `native/peer/transport.rs:530,1181,1203` |
+## Three facts the map adds
 
-**Whole-endpoint bound.** The core can have up to `320N` peer supplies out plus 320 local supplies. The local-supply bucket and Native actor mailbox each span peers, but neither caps all resident bytes. Even at fixed `N`, local waiting work, accumulated local exact reads, separate downloads, and whole HLS snapshots prevent deriving one endpoint memory ceiling from these constants. `core/byte_delivery.rs:369,546,934,975,1053,1160` · `native/byte_delivery.rs:35` · `app/app_page/reader.rs:412,445`
+1. **Between two endpoints that run this code, `busy` at the incoming test
+   is not reached while their controls arrive.** The asking side holds
+   itself to 320 toward one supplier first and lets the rest wait, and a
+   supplier's count for a request ends no later than the asker's. The
+   incoming test is for a peer that does not hold itself, which is the
+   malicious sender of RFC 9000's sentence. Without it one peer can make a
+   supplier hold an unbounded number of reply bodies. It stays.
+2. **What reaches a reader as `busy` ends its file.** A file that receives
+   `busy` ends, cancels its other reads and reports `file_transfer_busy`,
+   and there is no retry in the Core. Given 1 that is the outcome of a
+   stalled control lane (a pull that cannot be queued is answered `busy`
+   locally) and of a peer that breaks the window. It is not the outcome of
+   load.
+3. **Nothing bounds an endpoint across its pairs, and nothing did.** Local
+   origin reads share one bucket of 320, so what an origin reads at once is
+   bounded whatever the number of peers. Replies queued toward N peers and
+   partial replies from N suppliers are N times a pair's window.
 
-## 4. Coalescing
+## Assessment
 
-| Situation | Count and outcome | Source |
-|---|---|---|
-| Two consumers arrive while the same normalized extent is open | One range, one upstream pull or local read. Each distinct peer/request ID uses one incoming place for its peer, even if both IDs belong to the same peer. Each originating file slot or active player call still uses its own reader credit. Overlapping extents with different offsets or normalized lengths remain separate. | `core/byte_delivery.rs:397,535,695,932` · `page/watch-resource.ts:39` |
-| The reply completes | One shared peer payload, one cursor and weak sending entry per peer request. Local consumers receive their own result or continue accumulating. Delivery removes the range, so a later identical pull can start new work while an earlier reply is still queued. | `core/byte_delivery.rs:1034,1049,1053,1074` |
-| One consumer cancels or its downstream lane closes | Remove that consumer. The supplier and the other consumer continue while anyone remains. Last consumer gone releases the local read or sends upstream cancel while granted. After delivery, request/scope drops retire the named queued cursor. Bytes already accepted by the channel are past that queue. | `core/byte_delivery.rs:495,725,894,1113` · `native/data.rs:157` · `page/transport.ts:1089,1104` |
-| The common **supplier** lane closes | Its partial reply is discarded. The surviving consumers' range waits for an eligible supplier, then gets a fresh supplier request ID. | `core/byte_delivery.rs:893,908,968,980` |
-| Two page callers want the same attachment | They share one sink, download and window for that file key. Aborting one caller removes its symbol. The final caller leaving stops the sink. | `page/attachments.ts:596,604,611,617,644` |
+- **The structure stays as it is.** Two levels, credit from the receiver,
+  each hop its own. It is the mature form and it is already built.
+- **`MAX_RANGES` keeps its value and stands on its own.** It is the pair's
+  window: what one endpoint commits to one pair, 320 extents, 20 MiB. Its
+  comment says that and gives RFC 9000's sentence as the reason a pair has a
+  window at all. No evidence asks for another value: reaching it takes
+  twenty distinct full windows on one pair, and past it work waits.
+- **`CONTROL_QUEUE` keeps its relation to it,** four controls for each
+  extent a pair can have in flight.
+- **Nothing is added for the endpoint as a whole.** The number of pairs is
+  the room's and the planner's to bound. If an endpoint's total ever needs a
+  budget, the engine is its owner, since it "owns the extents in flight at
+  one endpoint", and the form is a third level of the same scheme.
 
-## 5. Backpressure from the reader to the origin
+## Not to be added
 
-| Hop | A file reader stops completing writes | Source |
-|---|---|---|
-| Sink → reader | `written` follows the awaited storage write. While it is pending the offset stays fixed. Other requested replies can finish, but the write and those slots still occupy the original 16 places. | `page/attachments.ts:669,678` · `core/byte_delivery.rs:1270,1318,1410` |
-| Reader → relay | The reader stops generating replacement pulls for this file. Already-issued pulls remain valid. The wire carries pull, cancel and error controls. It carries no disk-write acknowledgement or pause signal to the relay. | `core/byte_delivery.rs:170,257,1406` |
-| Relay → origin | A relay finishes receiving any already-requested extent, queues it downstream and releases the upstream supply slot immediately. It can dispatch other waiting work while its downstream writer is blocked. Once the stalled file's previous pulls are satisfied, that consumer produces no new origin reads. Other consumers continue. | `core/byte_delivery.rs:807,1034,1074,1084` |
-| Outgoing lane → local writer | Page drain waits at 64 KiB and wakes at 32 KiB. Native retries a refused SDK write on a low notification, configured at zero. Each holds pending reply cursors. Neither writer asks whether the ultimate file sink has written the bytes. | `page/transport.ts:1071,1097` · `native/data.rs:202,422` · `native/peer/transport.rs:1830,2386` |
-| Network → receiving adapter | Native actor congestion can stall the lane poller, then fill the separately charged 25 MiB receive handoff and cause room-data failure. The page delivers bulk messages into core independently of its storage promise. A slow disk alone need not raise the sender's channel buffered amount. | `native/peer.rs:2661,2684,2834` · `native/peer/transport.rs:344,2390` · `page/transport.ts:343` · `page/byte-delivery.ts:71,195` |
-| Origin → local I/O | Every admitted local supply starts its read without consulting downstream buffered amount. Native/App can finish it and queue the whole reply. The page file holder can finish a slice even after cancellation. The limits here are outstanding local supplies and each downstream peer's open requests. | `core/byte_delivery.rs:535,975,1074` · `native/byte_delivery.rs:261` · `page/byte-delivery.ts:177` |
-| Watch consumer stalls | An iterator suspended at `yield` stops refilling after its existing prefetch. Service-worker reads refill on the next stream pull. HLS/DASH loaders actively assemble the requested resource before handing it to the player. MP4 explicitly awaits playback backpressure before appending the next yielded bytes. | `page/watch-read-windows.ts:29` · `public/watch-media-worker.js:74` · `page/watch-hls-loader.ts:108` · `page/watch-dash-loader.ts:105` · `page/watch-mp4-media.ts:152` |
+A window that follows the forwarding setting. A window negotiated between
+peers. A retry of `busy`. A budget for the whole endpoint without a case
+that needs one.
 
-## 6. Who can reach each limit
+## What others do, for the record
 
-| Limit | With ordinary code | Effect of a peer using a different reader window | Source |
-|---|---|---|---|
-| 16 file or Watch reads | One file with 16 remaining extents fills its window. One long Watch range can fill its iterator. Concurrent loads through the same player wrapper share its 16 active calls. | Sixteen is enforced where the local reader runs. The supplier's incoming test is 320 per peer. | `core/byte_delivery.rs:706,1410` · `page/watch-read-windows.ts:15` · `page/watch-resource.ts:31` |
-| 320 distinct supplies | Twenty full windows of distinct files, resources or positions aimed at one supplier give `20 × 16`. One reader downloading 21 distinct files from one holder leaves work waiting. Twenty viewers simultaneously asking the same 16 exact extents require only 16 supplies at their common supplier. | A peer can present more than one ordinary window's demand. The supplier dispatch check still gates distinct active work, including local origin reads. | `core/byte_delivery.rs:934,975` · `core/byte_delivery_tests.rs:203,222` · `prototype/channel-core/tests/byte_delivery.rs:561,591,626` |
-| 320 incoming requests from one peer | One peer fetching 20 files in parallel, or one relay combining 20 noncoincident reader windows through a common upstream, can use 320 places. Twenty direct peers each asking 16 use only 16 places **each**. Held pulls and unfinished cursors can also occupy the places. | A peer need not run 20 readers to present 320 distinct request IDs. The next new valid pull faces the incoming admission check even if it could join an existing extent. | `core/byte_delivery.rs:535,695,706,709` · `core/byte_delivery_tests.rs:738,772` |
-| 1,280 control messages | A blocked/opening writer plus accumulated control traffic can fill it. One steady set of 320 outstanding pulls is insufficient by itself. Cancellation and replacement can enqueue further controls before old controls drain. The page test fills the writer explicitly. | Peer traffic can induce outgoing replies/errors. Queue occupancy depends on which direction is blocked and how quickly controls drain. There is no fixed viewer count for fullness. | `core/byte_delivery.rs:495,561,706` · `native/data.rs:389,396` · `page/transport.ts:1082,1097` · `tests/channel-session.test.ts:18975` |
-| 64 KiB range, 16 KiB frame, 32 KiB control | One ordinary full-size extent reaches 64 KiB and needs multiple bulk messages. Ordinary controls carry keys and IDs. Their encoded size determines the control-frame limit independently of reader count. | A larger finite pull is clamped. A larger incoming bulk message is subject to transport and matching reply validation. Oversized control is rejected. | `core/byte_delivery.rs:302,326,338,697,792` · `core/conversation.rs:97,109` |
-| Lane thresholds and Native queues | One sufficiently long transfer can repeatedly fill the page send allowance. Sustained traffic from concurrent files or viewers can outrun a Native writer, poller or actor. Many small events also consume receive charges. Reaching 25 MiB requires more charged data than one ordinary 1 MiB file window. | Different demand can increase traffic and queue pressure. The same local byte, message and SDK checks apply. Their exact trigger depends on drain rate, frame size and event capacity. | `page/transport.ts:1097` · `native/data.rs:422` · `native/byte_delivery.rs:35` · `native/peer/transport.rs:344,975` |
-| Watch size limits and playlist exception | One sufficiently large selected fragment, DASH manifest or MP4 sample can reach its loader-specific limit. One null-length HLS request can return a playlist larger than an ordinary extent. | Changing concurrency is unnecessary for either case. The resource type, selected byte span and reply metadata determine the applicable check. | `page/watch-hls-loader.ts:91,105` · `page/watch-dash-loader.ts:100` · `page/watch-mp4-media.ts:100` · `core/byte_delivery.rs:369` · `app/app_page/reader.rs:412` |
+libtorrent bounds bytes where they are held and lets requests queue: a peer
+may queue 2,000 block requests (`max_allowed_in_request_queue`), another
+block is read from disk only while a peer's send buffer is under 500 KiB
+(`send_buffer_watermark`), and one budget of 100 MiB for bytes waiting to be
+written holds for the whole client (`max_queued_disk_bytes`). Chromium opens
+at most 100 concurrent streams on an HTTP/2 session until the server says
+otherwise, and RFC 9113 recommends that limit "be no smaller than 100".
+The engine's pull by the reader gives the same effect as libtorrent's
+watermark: an origin reads for a download only what that download's window
+has asked for.
 
-## 7. What depends on the forwarding ceiling
+## Not established
 
-| Dependency | Current behavior or test | Source |
-|---|---|---|
-| Room topology | Room capacity validation uses the ceiling. File routing and Watch branches consume the resulting relay limits. The forwarding budget counts selected downstream peers by kind, including applicable file and Watch routes. The resulting plans supply the engine's upstream/downstream identities. | `core/room.rs:455,462,1536,1545` · `core/forwarding.rs:143,152,221,227,281` · `core/byte_delivery.rs:128,145` |
-| Core arithmetic | `MAX_RELAY_CAPACITY = 20` → `MAX_RANGES = 20 × READ_WINDOW = 320`. Its two runtime comparisons are incoming peer admission and outgoing supplier dispatch. | `core/access.rs:67` · `core/byte_delivery.rs:29,32,706,976` |
-| Adapter arithmetic | `CONTROL_QUEUE = 4 × MAX_RANGES = 1,280` → Native control FIFO capacity and WASM `control_queue_frames()` → page control writer admission. The frame sizes, channel byte thresholds, actor mailbox and receive-memory allowance have their own definitions. | `core/conversation.rs:13` · `native/data.rs:14,303` · `wasm/lib.rs:435,445,450` · `page/transport.ts:20,1082` · `native/byte_delivery.rs:37` · `native/peer/transport.rs:326,975` |
-| Numeric test pin | `twenty_receivers_at_a_full_window_fit_the_bound_with_bounded_frames` constructs 20 viewers × `READ_WINDOW` and explicitly asserts `MAX_RANGES == 320`. The 21-download integration test fixes the workload at 21 files, compares starts to `MAX_RANGES`, and asserts all 21 complete. | `core/byte_delivery_tests.rs:203,223` · `prototype/channel-core/tests/byte_delivery.rs:561,565,591,626` |
-| Tests that follow the constants | Core tests use `MAX_RANGES` for held pulls, continuation/dispatch, independent suppliers, per-peer admission, local waiting and route changes. The page control-pressure test fills `rust.control_queue_frames()` entries and checks that the affected pull gets `busy`. I found no byte-delivery test asserting the literal **1,280**. | `core/byte_delivery_tests.rs:469,600,642,683,719,741,789,815` · `prototype/channel-core/tests/byte_delivery.rs:499,593,634,674` · `tests/channel-session.test.ts:18976,18985` |
-
-**What I could not establish.** Static source gives payload envelopes and queue admission rules. It does not give an exact peak RSS, browser/SCTP internal allocation, or a fixed number of viewers that fills a transport queue under real scheduling. I found no finite whole-endpoint byte maximum for all supported reads, and no source-derived maximum for the complete HLS snapshot on this path. No builds, tests, servers or network operations were run. `core/byte_delivery.rs:369,1053,1160` · `app/app_page/reader.rs:412,445` · `native/peer/transport.rs:324,975` · `page/transport.ts:1097`
+Peak memory of a real process, which static reading cannot give. Whether a
+hostile peer's 320 distinct replies, 20 MiB, is more than a phone's page can
+afford: the map gives the envelope and no device figure.
