@@ -1,6 +1,8 @@
 # Maps of the six largest files
 
-[DESIGN.md](./DESIGN.md) is the proposal these maps support. [tests/](./tests/)
+[DESIGN.md](./DESIGN.md) is the proposal these maps support, and
+[SEVERAL-SHARES.md](./SEVERAL-SHARES.md) the cut for several shares from one
+person, with [shares.md](./shares.md) as its map of the single slots. [tests/](./tests/)
 holds ten inventories of what the tests state, by share: `tests-1` and
 `tests-2` are the page session's test file, `tests-3` and `tests-4` the other
 web tests, `tests-5` to `tests-8` the separate Rust test files of the Core,
