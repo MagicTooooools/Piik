@@ -40,8 +40,8 @@ use axum::{
     Json, Router,
 };
 use captures::{
-    capture_end_event, edit_capture, next_state, publish_capture_settings, transfer_source,
-    Capture, CapturePhase, CaptureResult, PageCaptures, SourceKind, SourceLease,
+    edit_capture, publish_capture_settings, transfer_source, Capture, CaptureEffect, CapturePhase,
+    PageCaptures, SourceKind, SourceLease,
 };
 use futures_util::{
     future::{AbortHandle, Abortable, BoxFuture, Shared},
@@ -1615,11 +1615,6 @@ async fn connection(
             send_control(&mut writer, initial).await?;
             let mut voice_shortcuts = app.voice_shortcuts.connect();
             let mut captures = PageCaptures::default();
-            let mut audio_errors = FuturesUnordered::new();
-            let mut capture_ends = FuturesUnordered::new();
-            let mut capture_bindings = FuturesUnordered::new();
-            let mut input_states = FuturesUnordered::new();
-            let mut audio_states = FuturesUnordered::new();
             let mut operations = FuturesUnordered::new();
             let mut capture_stops = FuturesUnordered::new();
             let mut opening: Option<BoxFuture<'static, Value>> = None;
@@ -1839,67 +1834,6 @@ async fn connection(
                     }
                     _ = host.closed() => return Ok("host_queue_closed"),
                     message = queue.recv() => message,
-                    Some((producer, changed, binding)) = capture_bindings.next(), if !capture_bindings.is_empty() => {
-                        let Some(Some(binding)): Option<Option<piik_channel_native::peer::CaptureBinding>> = binding else { continue };
-                        let Some(previous) = captures.publications.iter().find_map(|(id, c)| c.lease().filter(|l| l.producer_id() == producer).map(|_| *id)) else { continue };
-                        let mut capture = captures.publications.remove(&previous).unwrap();
-                        capture.pending.take();
-                        let Some(SourceLease::Capture(lease)) = &mut capture.active else { unreachable!() };
-                        lease.scope = binding.scope;
-                        lease.session_id = binding.session_id;
-                        lease.remote = binding.remote;
-                        lease.input_state = binding.input_state;
-                        let publication = lease.scope.publication_id;
-                        let event = json!({"type":"capture_rebound","previousPublicationId":previous,
-                            "publicationId":publication, "captureId":lease.id,"sessionId":lease.session_id,"roomId":lease.scope.room_id});
-                        if let Some(state) = &lease.input_state {
-                            input_states.push(next_state((publication, producer), state.clone()));
-                        }
-                        captures.publications.insert(publication, capture);
-                        capture_bindings.push(next_state(producer, changed));
-                        send_control(&mut writer, event).await?;
-                        continue;
-                    }
-                    Some((publication_id, capture_id, error)) = audio_errors.next(), if !audio_errors.is_empty() => {
-                        let error: Option<String> = error;
-                        let publication_id = captures.publications.iter().find_map(|(id, c)| c.lease().filter(|l| l.id == capture_id).map(|_| *id)).unwrap_or(publication_id);
-                        if error.is_some() && captures.publications.get(&publication_id).and_then(Capture::lease).is_some_and(|lease| lease.id == capture_id) {
-                            let event = json!({"type":"capture_audio_failed","publicationId":publication_id});
-                            timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
-                        }
-                        continue;
-                    }
-                    Some((publication_id, producer_id, result)) = capture_ends.next(), if !capture_ends.is_empty() => {
-                        let publication_id = captures.publications.iter().find_map(|(id,c)| c.active.as_ref().filter(|l| l.producer_id() == producer_id).map(|_| *id)).unwrap_or(publication_id);
-                        if let Some(capture) = captures.publications.get_mut(&publication_id) {
-                            let current = capture.active.as_ref().map(|lease| (lease.producer_id(), lease.id()));
-                            if let Some(event) = capture_end_event(publication_id, producer_id, current, result) {
-                                capture.active = None;
-                                timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
-                            }
-                        }
-                        continue;
-                    }
-                    Some(((publication_id, producer_id), changed, state)) = input_states.next(), if !input_states.is_empty() => {
-                        let state: Option<SourceView> = state;
-                        if let Some(state) = state.filter(|_| captures.publications.get(&publication_id).and_then(Capture::lease).is_some_and(|lease| lease.producer_id() == producer_id)) {
-                            let event = json!({"type":"input_state","publicationId":publication_id,"state":state});
-                            timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
-                            input_states.push(next_state((publication_id, producer_id), changed));
-                        }
-                        continue;
-                    }
-                    Some((publication_id, changed, state)) = audio_states.next(), if !audio_states.is_empty() => {
-                        let state: Option<SourceAudioState> = state;
-                        let publication_id = captures.publications.iter().find_map(|(id, c)| c.audio.as_ref().and_then(CaptureAudio::audio_state)
-                            .filter(|current| current.same_channel(&changed)).map(|_| *id)).unwrap_or(publication_id);
-                        if let Some(state) = state.filter(|_| captures.publications.get(&publication_id).and_then(|c| c.audio.as_ref()).and_then(CaptureAudio::audio_state).is_some_and(|current| current.same_channel(&changed))) {
-                            let event = json!({"type":"capture_audio_state","publicationId":publication_id,"state":state});
-                            timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
-                            audio_states.push(next_state(publication_id, changed));
-                        }
-                        continue;
-                    }
                     response = async {
                         tokio::select! {
                             response = catalog_reply(&mut targets) => response,
@@ -1947,94 +1881,21 @@ async fn connection(
                         timeout(IO_TIMEOUT, writer.send(Message::Text(response.to_string().into()))).await??;
                         continue;
                     }
-                    Some((id, publication_id, request, result)) = captures.next() => {
-                        let ended = (!request.is_aborted()).then(|| {
-                            let pending = captures.publications.get(&publication_id)?.pending.as_ref()?;
-                            if pending.kind != SourceKind::External { return None; }
-                            let CapturePhase::Committing(generation) = pending.phase else { return None; };
-                            external_page.resources.get(&generation)?.termination.result.as_ref().map(|_| generation)
-                        }).flatten();
-                        let mut initial_input = None;
-                        let mut initial_audio = None;
-                        let result = if request.is_aborted() {
-                            // Stop already retired this request, including a completed
-                            // future that had not yet been observed by the processor.
-                            drop(result);
-                            Err(anyhow!("capture_cancelled"))
-                        } else {
-                            match result {
-                                Ok(CaptureResult::Prepared { lease, codec }) => {
-                                    if let Some(state) = lease.audio.as_ref().and_then(CaptureAudio::audio_state) { audio_states.push(next_state(publication_id, state)); }
-                                    captures.install_prepared(publication_id, lease, codec)
-                                }
-                                Ok(CaptureResult::Committed(SourceLease::Capture(mut lease))) => {
-                                    let retained = lease.retains_video();
-                                    let capture = captures.publications.entry(publication_id).or_default();
-                                    if let Some(SourceLease::Capture(previous)) = capture.active.as_mut() { lease.adopt_previous(previous); }
-                                    let capture_id = lease.id;
-                                    if let Some(changed) = lease.binding.take() {
-                                        capture_bindings.push(next_state(lease.producer_id(), changed));
-                                    }
-                                    if let Some(ended) = lease.ended.take() {
-                                        let producer_id = lease.producer_id();
-                                        capture_ends.push(async move { (publication_id, producer_id, ended.await.ok()) });
-                                    }
-                                    if let Some(error) = lease.audio_error.take() {
-                                        audio_errors.push(async move { (publication_id, capture_id, error.await.ok()) });
-                                    }
-                                    if let Some(state) = &lease.input_state {
-                                        initial_input = Some(state.borrow().clone());
-                                        if !retained { input_states.push(next_state((publication_id, lease.producer_id()), state.clone())); }
-                                    }
-                                    if let Some(state) = lease.audio_state() {
-                                        initial_audio = Some(state.borrow().clone());
-                                    }
-                                    capture.pending = None;
-                                    capture.active = Some(SourceLease::Capture(lease));
-                                    if external_page.remove(publication_id) {
-                                        let event = external_input_event(publication_id, None, None, true, None);
-                                        timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
-                                    }
-                                    Ok(Value::Null)
-                                }
-                                Ok(CaptureResult::Committed(SourceLease::External(lease))) => {
-                                    let capture = captures.publications.entry(publication_id).or_default();
-                                    capture.pending = None;
-                                    capture.audio = None;
-                                    capture.active = Some(SourceLease::External(lease));
-                                    let event = capture.external_event(publication_id, false, false, None);
-                                    timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
-                                    Ok(Value::Null)
-                                }
-                                Err(error) => Err(error),
+                    effects = captures.next(
+                        |generation| external_page.resources.get(&generation).is_some_and(|r| r.termination.result.is_some()),
+                        |publication| external_page.permits.contains_key(&publication),
+                    ) => {
+                        for effect in effects {
+                            let event = match effect {
+                                CaptureEffect::Write(value) => Some(value),
+                                CaptureEffect::ClosePermit(publication) => external_page.remove(publication)
+                                    .then(|| external_input_event(publication, None, None, true, None)),
+                                CaptureEffect::RetireExternal { publication_id, generation } =>
+                                    retire_external(&mut captures.publications, &mut external_page, publication_id, generation),
+                            };
+                            if let Some(event) = event {
+                                send_control(&mut writer, event).await?;
                             }
-                        };
-                        if result.is_err() && !request.is_aborted() {
-                            if let Some(capture) = captures.publications.get_mut(&publication_id) {
-                                let external = capture.pending.as_ref().is_some_and(|pending| pending.kind == SourceKind::External);
-                                if ended.is_none() { capture.pending = None; }
-                                if external && ended.is_none() && external_page.permits.contains_key(&publication_id) {
-                                    let event = capture.external_event(publication_id, false, false, Some("external_input_failed"));
-                                    timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
-                                }
-                            }
-                        }
-                        // The commit reply lets the Browser expose the new selection and its
-                        // controls. Its mixer snapshot must already describe the selected source.
-                        if let Some(state) = initial_audio {
-                            let event = json!({"type":"capture_audio_state","publicationId":publication_id,"state":state});
-                            timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
-                        }
-                        let response = control_reply(id, result);
-                        timeout(IO_TIMEOUT, writer.send(Message::Text(response.to_string().into()))).await??;
-                        if let Some(generation) = ended {
-                            if let Some(event) = retire_external(&mut captures.publications, &mut external_page, publication_id, generation) {
-                                timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
-                            }
-                        }
-                        if let Some(state) = initial_input {
-                            let event = json!({"type":"input_state","publicationId":publication_id,"state":state});
-                            timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
                         }
                         continue;
                     }
@@ -2468,7 +2329,7 @@ async fn connection(
                     }
                     Operation::StopSelectedCapture { capture_id } => {
                         let publication = captures.publications.iter().find_map(|(publication, capture)| {
-                            matches!(&capture.active, Some(SourceLease::Capture(lease)) if lease.id == capture_id)
+                            matches!(&capture.active, Some(SourceLease::Capture { lease, .. }) if lease.id == capture_id)
                                 .then_some(*publication)
                         });
                         if let Some(publication_id) = publication {
@@ -2529,7 +2390,9 @@ async fn connection(
                         let update = captures.publications.get(&publication_id)
                             .ok_or_else(|| anyhow!("capture_unavailable"))
                             .and_then(|capture| {
-                                let audio = capture.audio.as_ref().ok_or_else(|| anyhow!("capture_unavailable"))?;
+                                let audio = capture
+                                    .audio()
+                                    .ok_or_else(|| anyhow!("capture_unavailable"))?;
                                 let current = capture.lease().map(|lease| lease.id);
                                 audio.configure_microphone(&room_id, capture_id, current, settings, picker)
                             });
