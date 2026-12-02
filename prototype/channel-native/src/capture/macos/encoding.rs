@@ -1,0 +1,360 @@
+//! One codec thread per encoding; one VT frame in flight and two ordered AUs.
+use super::{checked, Clock, Frames, Image, RawFrame};
+pub use crate::capture::encoding::{Encoding, EncodingControl};
+use crate::capture::{
+    adaptation::{Input, QualityPolicy},
+    cadence::{AdmissionRate, Cadence},
+    encoding::{Shared, Work},
+    frame_dropper::FrameDropper,
+    qp, FrameTiming, Settings, VideoCodec,
+};
+use crate::{media::clock::VIDEO_RTP_TICK_NS, EncodedFrame};
+use anyhow::{anyhow, ensure, Result};
+use cidre::{arc, cf, cm, cv, objc, vt};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+impl Encoding {
+    pub fn start(frames: Frames, settings: Settings) -> Result<Self> {
+        settings.validate()?;
+        ensure!(settings.fps <= i32::MAX as u32, "invalid encoder FPS");
+        let runtime = tokio::runtime::Handle::try_current()?;
+        Self::spawn("piik-mac-encoding", move |shared| {
+            let mut result = Ok(());
+            objc::ar_pool(|| result = run(shared, frames, settings, &runtime));
+            result
+        })
+    }
+}
+
+async fn next(
+    shared: &Shared,
+    frames: &Frames,
+    previous: Option<Instant>,
+) -> Result<Option<Work<RawFrame>>> {
+    let source = frames.control();
+    shared
+        .next(
+            |keyframe| {
+                frames.recv_after(if keyframe && frames.timing() == FrameTiming::Capture {
+                    None
+                } else {
+                    previous
+                })
+            },
+            || source.stopped(),
+        )
+        .await
+}
+
+struct Codec {
+    session: arc::R<vt::CompressionSession>,
+    transfer: arc::R<vt::PixelTransferSession>,
+    size: (u32, u32),
+    qp: qp::H264,
+}
+impl Codec {
+    fn new(settings: Settings) -> Result<Self> {
+        use vt::compression::{encoder_spec_keys as spec, keys, profile_level};
+        let attrs = cf::Dictionary::with_keys_values(
+            &[
+                cv::pixel_buffer_keys::pixel_format(),
+                cv::pixel_buffer_keys::io_surf_props(),
+            ],
+            &[
+                cv::PixelFormat::_32_BGRA.to_cf_number(),
+                &*cf::Dictionary::new(),
+            ],
+        )
+        .ok_or_else(|| anyhow!("image attributes allocation failed"))?;
+        let transfer = checked(vt::PixelTransferSession::new())?;
+        let hardware = cf::Dictionary::with_keys_values(
+            &[spec::require_hw_accelerated_video_encoder()],
+            &[cf::Boolean::value_true()],
+        )
+        .ok_or_else(|| anyhow!("hardware specification allocation failed"))?;
+        let session = checked(vt::CompressionSession::new::<()>(
+            settings.width,
+            settings.height,
+            cm::VideoCodec::H264,
+            Some(&hardware),
+            Some(&attrs),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))?;
+        // Construct the complete owner before property/prepare calls so every
+        // partial initialization error still invalidates both sessions.
+        let mut codec = Self {
+            session,
+            transfer,
+            size: (settings.width, settings.height),
+            qp: qp::H264::default(),
+        };
+        checked(codec.transfer.set_scaling_normal())?;
+        checked(
+            codec
+                .session
+                .set_prop(keys::real_time(), Some(cf::Boolean::value_true())),
+        )?;
+        checked(codec.session.set_prop(
+            keys::allow_frame_reordering(),
+            Some(cf::Boolean::value_false()),
+        ))?;
+        checked(codec.session.set_prop(
+            keys::profile_lvl(),
+            Some(profile_level::h264::constrained_baseline_auto_lvl()),
+        ))?;
+        checked(codec.session.set_prop(
+            keys::expected_frame_rate(),
+            Some(&cf::Number::from_i32(settings.fps as i32)),
+        ))?;
+        codec.bitrate(settings.bitrate)?;
+        checked(codec.session.prepare())?;
+        Ok(codec)
+    }
+    fn fits(&self, settings: Settings) -> bool {
+        self.size == (settings.width, settings.height)
+    }
+    fn bitrate(&mut self, bitrate: u32) -> Result<()> {
+        checked(self.session.set_prop(
+            vt::compression::keys::avarage_bit_rate(),
+            Some(&cf::Number::from_i64(i64::from(bitrate))),
+        ))
+    }
+    fn encode(
+        &mut self,
+        image: &Image,
+        time: Instant,
+        duration: cm::Time,
+        force: bool,
+        clock: Clock,
+    ) -> Result<Option<EncodedFrame>> {
+        // VT may retain an input after its AU callback. Its pool alone decides
+        // when that pixel buffer can be reused; never overwrite a submitted image.
+        let pool = self
+            .session
+            .pixel_buf_pool()
+            .ok_or_else(|| anyhow!("missing VT input pool"))?;
+        let destination = checked(pool.pixel_buf())?;
+        checked(self.transfer.transfer(image.pixels(), &destination))?;
+        let props = if force {
+            Some(
+                cf::Dictionary::with_keys_values(
+                    &[vt::compression_props::frame_keys::force_key_frame()],
+                    &[cf::Boolean::value_true()],
+                )
+                .ok_or_else(|| anyhow!("frame properties allocation failed"))?,
+            )
+        } else {
+            None
+        };
+        let pts = clock.timestamp(time);
+        let (reply, result) = mpsc::sync_channel(1);
+        checked(self.session.enc_frame_with_output_handler(
+            &destination,
+            pts,
+            duration,
+            props.as_deref(),
+            std::ptr::null_mut(),
+            move |status, flags, sample| {
+                let output = checked(status.result()).and_then(|_| {
+                    if flags.contains(vt::EncodeInfoFlags::FRAME_DROPPED) {
+                        return Ok(None);
+                    }
+                    sample.map(|sample| access_unit(sample, clock)).transpose()
+                });
+                let _ = reply.send(output);
+            },
+        ))?;
+        drop(destination);
+        match result.try_recv() {
+            Ok(frame) => frame,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow!("VT callback closed before output"))
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                // Same public completion pattern used by the prior mature VT
+                // wrapper: force only this accepted frame out if still pending.
+                checked(self.session.complete_frames(pts))?;
+                result
+                    .recv()
+                    .map_err(|_| anyhow!("VT callback closed before output"))?
+            }
+        }
+    }
+}
+impl Drop for Codec {
+    fn drop(&mut self) {
+        self.session.invalidate();
+        self.transfer.invalidate();
+    }
+}
+fn access_unit(sample: &cm::SampleBuf, clock: Clock) -> Result<EncodedFrame> {
+    let keyframe = sample.is_key_frame();
+    let format = sample
+        .format_desc()
+        .ok_or_else(|| anyhow!("missing H264 format"))?;
+    let (count, header) = checked(format.h264_params_count_and_header_len())?;
+    ensure!((1..=4).contains(&header), "invalid H264 length header");
+    let mut bytes = Vec::new();
+    if keyframe {
+        for index in 0..count {
+            bytes.extend_from_slice(&[0, 0, 0, 1]);
+            bytes.extend_from_slice(checked(format.h264_param_set_at(index))?);
+        }
+    }
+    let block = sample
+        .data_buf()
+        .ok_or_else(|| anyhow!("missing H264 data"))?;
+    let data = checked(Vec::<u8>::try_from(block))?;
+    ensure!(!data.is_empty(), "empty H264 output");
+    let mut data = data.as_slice();
+    while !data.is_empty() {
+        let header = header as usize;
+        ensure!(data.len() >= header, "truncated H264 length");
+        let length = data[..header]
+            .iter()
+            .fold(0usize, |size, byte| (size << 8) | usize::from(*byte));
+        data = &data[header..];
+        ensure!(length > 0 && length <= data.len(), "truncated H264 NAL");
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend_from_slice(&data[..length]);
+        data = &data[length..];
+    }
+    Ok(EncodedFrame {
+        vp8: None,
+        bytes,
+        keyframe,
+        presentation_time: clock.project(sample.pts())?,
+    })
+}
+
+fn run(
+    shared: &Shared,
+    frames: Frames,
+    settings: Settings,
+    runtime: &tokio::runtime::Handle,
+) -> Result<()> {
+    let clock = frames.clock();
+    let started = Instant::now();
+    let mut policy = QualityPolicy::new(VideoCodec::H264, settings.degradation_preference, 0);
+    let requested_max = (frames.timing() == FrameTiming::Capture).then_some(settings.fps);
+    let mut frame_limit = requested_max;
+    let mut cadence = Cadence::new(requested_max.unwrap_or(settings.fps));
+    let mut admission_rate = AdmissionRate::default();
+    let mut dropper = FrameDropper::new();
+    dropper.set_rates(settings.bitrate as f32 / 1000.0, 0.0);
+    let mut codec: Option<Codec> = None;
+    let mut bitrate = settings.bitrate;
+    let mut previous_raw = None;
+    let mut submitted: Option<(Instant, Instant)> = None;
+    let mut pending_keyframe = false;
+    let result = (|| {
+        while let Some(work) = runtime.block_on(next(shared, &frames, previous_raw))? {
+            let (raw, explicit_force) = match work {
+                Work::Bitrate(next) => {
+                    bitrate = next;
+                    if let Some(codec) = &mut codec {
+                        codec.bitrate(bitrate)?;
+                    }
+                    dropper.set_rates(bitrate as f32 / 1000.0, admission_rate.fps.unwrap_or(0.0));
+                    continue;
+                }
+                Work::Frame(raw, force) => (raw, force),
+            };
+            let repeated = previous_raw == Some(raw.time);
+            previous_raw = Some(raw.time);
+            let mut force = explicit_force || pending_keyframe;
+            let (width, height) = raw.image.size();
+            let fitted = Settings {
+                bitrate,
+                ..settings.fitted(width, height)
+            };
+            let pixels = codec
+                .as_ref()
+                .map_or(fitted.width * fitted.height, |codec| {
+                    codec.size.0 * codec.size.1
+                });
+            policy.tick(
+                started.elapsed().as_millis() as u64,
+                Input {
+                    pixels,
+                    fps: admission_rate.fps.unwrap_or(0.0).round() as u32,
+                },
+            );
+            let restrictions = policy.restrictions();
+            let fitted = restrictions.apply(fitted, requested_max);
+            let (fitted, codec_limit) = VideoCodec::H264.encoding_settings(fitted, requested_max);
+            let next_limit = restrictions.frame_rate_limit(codec_limit);
+            if next_limit != frame_limit {
+                frame_limit = next_limit;
+                cadence = Cadence::new(frame_limit.unwrap_or(settings.fps));
+                admission_rate = AdmissionRate::default();
+            }
+            let source_time = clock.timestamp(raw.time).value / 100;
+            if !force && frame_limit.is_some() && !cadence.accept(source_time) {
+                continue;
+            }
+            if !repeated {
+                if let Some(fps) = admission_rate.observe(source_time) {
+                    if dropper.should_drop_at_rate(bitrate as f32 / 1000.0, fps) && !force {
+                        policy.report_drop();
+                        continue;
+                    }
+                }
+            }
+            if codec.as_ref().is_none_or(|codec| !codec.fits(fitted)) {
+                // Each encode returns only after its one callback; no old AU is
+                // in flight when this session is invalidated on a size change.
+                drop(codec.take());
+                codec = Some(Codec::new(fitted)?);
+                force = true;
+            }
+            // ExpectedFrameRate is only VT's startup hint. Actual admission and
+            // sample duration follow this encoding's observed source cadence.
+            let duration = admission_rate.fps.map_or(cm::Time::invalid(), |fps| {
+                cm::Time::new(
+                    (1_000_000_000.0 / fps).round().max(1.0) as i64,
+                    1_000_000_000,
+                )
+            });
+            let codec = codec.as_mut().unwrap();
+            let mut time = raw.time;
+            if frames.timing() == FrameTiming::Capture {
+                if let Some((last_raw, last_pts)) = submitted {
+                    if explicit_force && raw.time == last_raw {
+                        time = clock.project(cm::Clock::host_time_clock().time())?;
+                    }
+                    time = time.max(last_pts + Duration::from_nanos(VIDEO_RTP_TICK_NS));
+                }
+            }
+            let frame = codec.encode(&raw.image, time, duration, force, clock)?;
+            submitted = Some((raw.time, time));
+            let Some(frame) = frame else {
+                policy.report_drop();
+                pending_keyframe = force;
+                continue;
+            };
+            policy.report_encoded(
+                codec.qp.parse(&frame.bytes),
+                started.elapsed().as_micros() as u64,
+            );
+            dropper.fill(frame.bytes.len(), !frame.keyframe);
+            pending_keyframe = force && !frame.keyframe;
+            if !shared.push(frame) {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    // The sole codec owner completes and invalidates on this thread before joining.
+    // A failure retires only this encoding; Frames/source/audio remain untouched.
+    let completed = codec
+        .as_ref()
+        .map_or(Ok(()), |codec| checked(codec.session.complete_all()));
+    drop(codec);
+    result.and(completed)
+}

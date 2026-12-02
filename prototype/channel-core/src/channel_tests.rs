@@ -1,0 +1,606 @@
+use crate::identity::PeerCapabilities;
+use super::*;
+
+#[test]
+fn pair_repair_uses_only_an_acknowledged_room_scope() {
+    for invalidate_scope in [false, true] {
+        let mut binding = crate::remote::Binding::for_test(
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            Uuid::from_u128(3),
+            24,
+            23,
+        );
+        if invalidate_scope {
+            binding.invalidate_scope();
+        }
+        binding.retire_routes();
+        assert_eq!(binding.awaiting_pair_failure(), !invalidate_scope);
+    }
+}
+
+#[test]
+fn decorative_icon_keys_are_bounded_but_not_a_preset_enum() {
+    let key = "future-Preset_42";
+    let icon: IdentityIcon = serde_json::from_value(serde_json::json!(key)).unwrap();
+    assert_eq!(serde_json::to_value(icon).unwrap(), key);
+    for invalid in [
+        String::new(),
+        "x".repeat(65),
+        "https://example.com/icon".into(),
+        "two words".into(),
+    ] {
+        assert!(serde_json::from_value::<IdentityIcon>(serde_json::json!(invalid)).is_err());
+    }
+    use base64ct::{Base64, Encoding};
+    let image = format!(
+        "data:image/png;base64,{}",
+        Base64::encode_string(b"\x89PNG\r\n\x1a\n")
+    );
+    let icon: IdentityIcon = serde_json::from_value(serde_json::json!(image)).unwrap();
+    assert_eq!(serde_json::to_value(icon).unwrap(), image);
+    assert!(Request::parse(
+        &serde_json::json!({
+            "type":"set_profile", "name":"Friend", "avatar":image
+        })
+        .to_string()
+    )
+    .is_ok());
+    for invalid in [
+        "data:image/png;base64,".into(),
+        "data:image/png;base64,not-an-image".into(),
+        "data:image/png;base64,PHN2Zz4=".into(),
+        image.replace("image/png", "image/webp"),
+        image.replace("image/png", "image/svg+xml"),
+        format!("{image}{}", "A".repeat(IDENTITY_IMAGE_URL_BYTES)),
+    ] {
+        assert!(serde_json::from_value::<IdentityIcon>(serde_json::json!(invalid)).is_err());
+        assert!(Request::parse(
+            &serde_json::json!({
+                "type":"set_profile", "name":"Friend", "avatar":invalid
+            })
+            .to_string()
+        )
+        .is_err());
+    }
+    for invalid in [
+        serde_json::json!({"type":"set_name", "name":"Friend"}),
+        serde_json::json!({"type":"set_profile", "name":"Friend", "avatar":"couch"}),
+    ] {
+        assert!(Request::parse(&invalid.to_string()).is_err());
+    }
+    assert!(Request::parse(r#"{"type":"set_profile","name":"Friend"}"#).is_ok());
+    let personal = Request::parse(&serde_json::json!({
+        "type": "set_profile", "name": "Friend", "avatar": null, "userId": Uuid::new_v4()
+    }).to_string()).unwrap();
+    assert_eq!(serde_json::to_value(personal).unwrap(), serde_json::json!({
+        "type": "set_profile", "name": "Friend", "avatar": null
+    }));
+}
+
+#[test]
+fn image_directory_and_active_host_output_fit_the_domain_socket_budget() {
+    use crate::{
+        file_room::FilePlan,
+        host::{HostAction, HostInput, RoomHost},
+        wire::*,
+    };
+    use base64ct::{Base64, Encoding};
+
+    let mut bytes = Base64::decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==").unwrap();
+    bytes.resize(
+        (IDENTITY_IMAGE_URL_BYTES - "data:image/png;base64,".len()) / 4 * 3,
+        0,
+    );
+    let picture = format!("data:image/png;base64,{}", Base64::encode_string(&bytes));
+    let icon = IdentityIcon::try_from(picture.clone()).unwrap();
+    let mut channel = Channel::new("owner".into(), vec![]);
+    let sessions: Vec<_> = (0..20)
+        .map(|index| {
+            channel
+                .join(
+                    Admission {
+                        version: crate::PRODUCT_VERSION,
+                        snapshot_form: Default::default(),
+                        capabilities: PeerCapabilities {
+                            can_use_peer_transport: true,
+                            ..PeerCapabilities::default()
+                        },
+                        name: "Participant",
+                        credential: None,
+                        owner_key: (index == 0).then_some("owner"),
+                        resume: None,
+                    },
+                    Uuid::new_v4(),
+                    0,
+                )
+                .unwrap()
+                .session_id
+        })
+        .collect();
+    let owner = channel.identity.sessions[&sessions[0]].user_id;
+    let room_id = "r".repeat(128);
+    let mut policy = crate::RoomState::new(
+        room_id.clone(),
+        "房".repeat(64),
+        RoomIcon::default(),
+        owner,
+        RoomAccess::Public,
+        false,
+        None,
+    )
+    .unwrap();
+    policy.appearance.picture = Some(picture.clone());
+    let mut host = RoomHost::new(policy);
+    host.dispatch(HostInput {
+        hosting_mode: Default::default(),
+        channel_owner_id: Uuid::nil(),
+        service_endpoint: None,
+        now: 0,
+        binding_id: Uuid::new_v4(),
+        host_session_id: sessions[0],
+        revision: 1,
+        confirmed_pairs: Default::default(),
+        disconnected_pairs: Default::default(),
+        failed_pairs: Vec::new(),
+        endpoints: channel.identity.endpoints(),
+        action: HostAction::Sync,
+    })
+    .unwrap();
+    let mut output = host.finish(None).unwrap();
+    // Full directory, three active rooms, both publication kinds, voice and one
+    // attachment selection per active room. This is not a total catalog limit.
+    output.projection.participant_session_ids = sessions.clone();
+    output.projection.picture = Some(picture.clone());
+    output.projection.publications = sessions
+        .iter()
+        .flat_map(|session| {
+            [Kind::Screen, Kind::Voice].map(|kind| PublicationInfo {
+                screen: (kind == Kind::Screen).then(|| crate::wire::ScreenInfo {
+                    predecessor: None,
+                    direct_limit: None,
+                    source: Default::default(),
+                    title: None,
+                }),
+                id: Uuid::new_v4(),
+                room_id: room_id.clone(),
+                session_id: *session,
+                user_id: channel.identity.sessions[session].user_id,
+                kind,
+                paused: false,
+                audience: if kind == Kind::Screen {
+                    sessions
+                        .iter()
+                        .filter(|viewer| *viewer != session)
+                        .map(|viewer| PublicationAudience {
+                            session_id: *viewer,
+                            helper_session_id: None,
+                            state: AudienceState::Active,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                video_settings: (kind == Kind::Screen).then_some(VideoSettings {
+                    degradation_preference: DegradationPreference::Balanced,
+                    ceiling: VideoCeiling {
+                        resolution: VideoResolution {
+                            width: 1280,
+                            height: 720,
+                        },
+                        max_framerate: 29.97,
+                        max_bitrate: 2_500_000,
+                    },
+                }),
+            })
+        })
+        .collect();
+    output.projection.voice = sessions
+        .iter()
+        .map(|session| VoiceInfo {
+            session_id: *session,
+            room_id: room_id.clone(),
+            muted: false,
+            deafened: false,
+        })
+        .collect();
+    for view in output.projection.views.values_mut() {
+        view.reading = true;
+        view.subscriptions = output
+            .projection
+            .publications
+            .iter()
+            .map(|source| source.id)
+            .collect();
+        view.files = (0..8)
+            .map(|index| FilePlan {
+                author_id: sessions[0],
+                room_id: room_id.clone(),
+                message_seq: index + 1,
+                attachment: crate::AttachmentDescriptor {
+                    id: Uuid::new_v4(),
+                    name: "🖼".repeat(240),
+                    size: crate::ATTACHMENT_LIMITS.max_file_bytes,
+                    media_type: "application/octet-stream".into(),
+                    sha256: "f".repeat(64),
+                },
+                source_id: Some(sessions[0]),
+                upstream: Some(sessions[1]),
+                downstream: vec![sessions[2], sessions[3]],
+                receiving: true,
+            })
+            .collect();
+    }
+    let room = output.projection.snapshot(sessions[0], true).unwrap();
+    output.projection.flows = room
+        .publications
+        .iter()
+        .flat_map(|source| {
+            sessions
+                .iter()
+                .filter(move |session| **session != source.session_id)
+                .map(|receiver| crate::transport::Flow {
+                    id: Uuid::new_v4(),
+                    publication_id: source.id,
+                    input_flow_id: Some(Uuid::new_v4()),
+                    sender: sessions[0],
+                    receiver: *receiver,
+                    selected: true,
+                    proof: None,
+                    presentation: false,
+                })
+        })
+        .collect();
+    let host_bytes = serde_json::to_vec(&Command::HostOutput {
+        room_id: room_id.clone(),
+        output,
+    })
+    .unwrap()
+    .len();
+    let mut state = channel.snapshot(sessions[0]);
+    state.channel.icon = icon.clone();
+    state.channel.name = "域".repeat(64);
+    state.users = (0..64)
+        .map(|_| UserSummary {
+            id: Uuid::new_v4(),
+            name: "名".repeat(40),
+            version: "a".repeat(64),
+        })
+        .collect();
+    for index in 0..64 {
+        let id = format!("{index:0128}");
+        let mut view = room.clone();
+        view.room.id = id.clone();
+        view.room.members = Some(state.users.iter().map(|user| user.id).collect());
+        view.room.delivery = Some(RoomDelivery {
+            host_session_id: sessions[0],
+            binding_id: Uuid::new_v4(),
+        });
+        for publication in &mut view.publications {
+            publication.id = Uuid::new_v4();
+            publication.room_id = id.clone();
+        }
+        for voice in &mut view.voice {
+            voice.room_id = id.clone();
+        }
+        for file in &mut view.files {
+            file.room_id = id.clone();
+        }
+        if index < 3 {
+            state
+                .subscriptions
+                .extend(view.publications.iter().map(|source| source.id));
+            state.publications.extend(view.publications);
+            state.voice.extend(view.voice);
+            state.files.extend(view.files);
+        } else {
+            view.room.reading = false;
+            view.room.picture = None;
+            view.room.participant_session_ids.clear();
+            view.room.file_activity.clear();
+            view.room.delivery = None;
+        }
+        state.channel.rooms.push(view.room);
+    }
+    state.pairs = sessions
+        .iter()
+        .skip(1)
+        .map(|peer| PairInfo {
+            udp_preparation: None,
+            can_receive_video_layers: false,
+            id: Uuid::new_v4(),
+            peer_id: *peer,
+            rooms: state
+                .channel
+                .rooms
+                .iter()
+                .map(|room| room.id.clone())
+                .collect(),
+            outgoing: state
+                .publications
+                .iter()
+                .take(64)
+                .map(|source| FlowBinding {
+                    id: Uuid::new_v4(),
+                    publication_id: source.id,
+                    input_flow_id: Some(Uuid::new_v4()),
+                    presentation: false,
+                    selected: true,
+                })
+                .collect(),
+            incoming: state
+                .publications
+                .iter()
+                .take(64)
+                .map(|source| FlowBinding {
+                    id: Uuid::new_v4(),
+                    publication_id: source.id,
+                    input_flow_id: Some(Uuid::new_v4()),
+                    presentation: false,
+                    selected: true,
+                })
+                .collect(),
+        })
+        .collect();
+    let mut durable = channel.export_state();
+    durable.header.icon = icon.clone();
+    durable.users = state
+        .users
+        .iter()
+        .map(|user| StoredUser {
+            id: user.id,
+            name: user.name.clone(),
+            avatar: Some(picture.clone()),
+            credential: [255; 32],
+        })
+        .collect();
+    durable.header.hosted_rooms = state
+        .channel
+        .rooms
+        .iter()
+        .map(|room| {
+            (
+                room.id.clone(),
+                crate::host::RoomSummary {
+                    id: room.id.clone(),
+                    name: room.name.clone(),
+                    icon: room.icon.clone(),
+                    creator_id: room.creator_id,
+                    access: room.access,
+                    hidden: room.hidden,
+                    has_password: room.has_password,
+                    voice_bitrate: room.voice_bitrate,
+                    relay_capacity: room.relay_capacity,
+                },
+            )
+        })
+        .collect();
+    let backup_bytes = serde_json::to_vec(&crate::backup::DomainMetadata {
+        version: 2,
+        state: durable,
+        owner_key: "owner".into(),
+    })
+    .unwrap()
+    .len();
+    let event = Event::State { state };
+    let snapshot_bytes = serde_json::to_vec(&event).unwrap().len();
+    let mut encoder = crate::wire_images::StateImageEncoder::default();
+    let mut decoder = crate::wire_images::StateImageDecoder::default();
+    let full = encoder.encode(&event).unwrap();
+    decoder.decode(&full).unwrap();
+    let compact = encoder.encode(&event).unwrap();
+    let restored = decoder.decode(&compact).unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&event).unwrap()
+    );
+    assert!(compact.len() < full.len());
+    let mut oversized: serde_json::Value = serde_json::from_str(&compact).unwrap();
+    oversized["padding"] =
+        serde_json::Value::String("x".repeat(CHANNEL_MESSAGE_BYTES - snapshot_bytes));
+    let oversized = oversized.to_string();
+    assert!(oversized.len() < CHANNEL_MESSAGE_BYTES);
+    assert_eq!(decoder.decode(&oversized).err(), Some("message_too_large"));
+    eprintln!("identity directory: {snapshot_bytes} bytes; host output: {host_bytes} bytes; domain backup: {backup_bytes} bytes");
+    assert!(snapshot_bytes < CHANNEL_MESSAGE_BYTES);
+    assert!(host_bytes < CHANNEL_MESSAGE_BYTES);
+    assert!(backup_bytes < crate::backup::RECORD_BYTES);
+}
+
+#[test]
+fn malformed_known_command_preserves_request_id() {
+    let request = Request::parse(
+        r#"{"type":"set_profile","requestId":"operation","name":false}"#,
+    );
+    assert!(
+        matches!(request, Err((Some(request_id), "invalid_request")) if request_id == "operation")
+    );
+}
+
+#[test]
+fn text_limits_match_browser_utf16_and_room_history() {
+    let mut channel = Channel::new("owner".into(), vec![]);
+    let owner = channel
+        .join(
+            Admission {
+                version: crate::PRODUCT_VERSION,
+                snapshot_form: Default::default(),
+                capabilities: PeerCapabilities {
+                    can_use_peer_transport: true,
+                    ..PeerCapabilities::default()
+                },
+                name: "Owner",
+                credential: None,
+                owner_key: Some("owner"),
+                resume: None,
+            },
+            Uuid::new_v4(),
+            0,
+        )
+        .unwrap();
+    let context = crate::host::RequestContext {
+        connection: channel.identity.sessions[&owner.session_id].connection.unwrap(),
+        session_id: owner.session_id,
+        request_id: None,
+        now: 0,
+    };
+    let prior = crate::Effects::default();
+    assert!(channel
+        .handle(
+            &context,
+            Command::SetProfile {
+                avatar: Some(None),
+                name: Some("\u{1f600}".repeat(21))
+            },
+            &prior
+        )
+        .is_err());
+    assert!(channel
+        .handle(
+            &context,
+            Command::UpdateDomain {
+                ask_unnamed_member_name: None,
+                name: Some("\u{1f600}".repeat(33)),
+                icon: Default::default(),
+            },
+            &prior
+        )
+        .is_err());
+    assert!(channel
+        .handle(
+            &context,
+            Command::UpdateDomain {
+                ask_unnamed_member_name: None,
+                name: Some("   ".into()),
+                icon: Default::default(),
+            },
+            &prior
+        )
+        .is_err());
+    channel
+        .handle(
+            &context,
+            Command::UpdateDomain {
+                ask_unnamed_member_name: None,
+                name: Some(format!(" {} ", "\u{1f600}".repeat(32))),
+                icon: Default::default(),
+            },
+            &prior,
+        )
+        .unwrap();
+    assert_eq!(
+        channel.snapshot(owner.session_id).channel.name,
+        "\u{1f600}".repeat(32)
+    );
+    let mut old = serde_json::to_value(channel.export_state()).unwrap();
+    old["version"] = serde_json::json!(3);
+    assert_eq!(
+        channel.import_state(serde_json::from_value(old).unwrap()),
+        Err("invalid_state")
+    );
+    assert!(crate::history::MessageDraft::new(
+        channel.identity.sessions[&owner.session_id].user_id,
+        "limit".into(),
+        "\u{1f600}".repeat(2000),
+        vec![],
+        Default::default(),
+        vec![],
+        None,
+        0
+    )
+    .is_ok());
+    assert!(crate::history::MessageDraft::new(
+        channel.identity.sessions[&owner.session_id].user_id,
+        "excess".into(),
+        "\u{1f600}".repeat(2001),
+        vec![],
+        Default::default(),
+        vec![],
+        None,
+        0
+    )
+    .is_err());
+}
+
+#[test]
+fn consecutive_profile_and_domain_patches_merge_before_projection() {
+    let mut channel = Channel::new("owner".into(), vec![]);
+    let owner = channel
+        .join(
+            Admission {
+                version: crate::PRODUCT_VERSION,
+                snapshot_form: Default::default(),
+                capabilities: PeerCapabilities {
+                    can_use_peer_transport: true,
+                    ..PeerCapabilities::default()
+                },
+                name: "Owner",
+                credential: None,
+                owner_key: Some("owner"),
+                resume: None,
+            },
+            Uuid::new_v4(),
+            0,
+        )
+        .unwrap();
+
+    let image = "data:image/png;base64,iVBORw0KGgo=";
+    let session = owner.session_id;
+    let user_id = channel.identity.owner_id;
+    let context = crate::host::RequestContext {
+        connection: channel.identity.sessions[&session].connection.unwrap(),
+        session_id: session,
+        request_id: None,
+        now: 0,
+    };
+    let prior = crate::Effects::default();
+    let mut apply = |value| channel.handle(&context, serde_json::from_value(value).unwrap(), &prior);
+    apply(serde_json::json!({"type":"set_profile","avatar":image})).unwrap();
+    apply(serde_json::json!({"type":"set_profile","name":"Renamed"})).unwrap();
+    apply(serde_json::json!({"type":"update_domain","icon":"star"})).unwrap();
+    apply(serde_json::json!({"type":"update_domain","name":"New site"})).unwrap();
+    let user = &channel.identity.users[&user_id];
+    assert_eq!(user.name, "Renamed");
+    assert_eq!(user.avatar.as_deref(), Some(image));
+    let domain = channel.snapshot(session).channel;
+    assert_eq!(domain.name, "New site");
+    assert_eq!(serde_json::to_value(domain.icon).unwrap(), "star");
+    let clear =
+        serde_json::from_value(serde_json::json!({"type":"set_profile","avatar":null})).unwrap();
+    channel.handle(&context, clear, &prior).unwrap();
+    assert_eq!(channel.identity.users[&user_id].avatar, None);
+    assert_eq!(channel.identity.users[&user_id].name, "Renamed");
+    assert!(serde_json::from_value::<Command>(
+        serde_json::json!({"type":"set_profile","avatar":"bad"})
+    )
+    .is_err());
+}
+
+#[test]
+fn domain_terminals_and_notifications_have_distinct_wire_roles() {
+    use crate::wire::{Event, ReplyResult, Request};
+    use serde_json::json;
+
+    let scoped = |result| json!({"type":"reply", "requestId":"a", "roomId":"r", "result":result});
+    let invite = scoped(json!({"type":"invite", "key":"k"}));
+    let event: Event = serde_json::from_value(invite.clone()).unwrap();
+    assert_eq!(serde_json::to_value(event).unwrap(), invite);
+    let unknown: Event = serde_json::from_value(scoped(json!({"type":"future", "detail":3}))).unwrap();
+    assert!(matches!(unknown, Event::Reply { request_id, room_id: Some(room), result: ReplyResult::Unknown }
+        if request_id == "a" && room == "r"));
+    for malformed in [
+        json!({"type":"reply","result":{"type":"done"}}),
+        json!({"type":"reply","requestId":"","result":{"type":"done"}}),
+        scoped(json!({"type":"invite"})),
+        scoped(json!({"type":"room_created"})),
+    ] {
+        assert!(serde_json::from_value::<Event>(malformed).is_err());
+    }
+    let notice: Event = serde_json::from_value(json!({"type":"later_notice","requestId":"a"})).unwrap();
+    assert!(matches!(notice, Event::Unknown));
+    assert!(matches!(Request::parse(r#"{"type":"later_command","requestId":"a","detail":3}"#),
+        Err((Some(id), "unsupported")) if id == "a"));
+    let deferred = Event::completion(None, Some("r".into()), ReplyResult::Deleted { data_removed: true });
+    assert!(matches!(deferred, Event::Deferred { .. }));
+    assert!(serde_json::to_value(deferred).is_err());
+}

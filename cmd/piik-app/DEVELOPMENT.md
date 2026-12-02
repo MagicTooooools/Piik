@@ -1,0 +1,59 @@
+# Piik App Development
+
+Build, package and verify the shared Rust App from the repository root. The
+[App guide](./README.md) and its Chinese counterpart describe published releases.
+
+## Run From Source
+
+Install the tools in [Run from source](../../docs/README.md#run-from-source), then:
+
+```sh
+npm ci
+npm run build:web
+```
+
+Follow the [Rust App startup owner](../../prototype/channel-server/README.md#local-app-link)
+for capture-enabled builds, local approval, saved sites and the tunnel helper.
+The App and Server consume the same Rust core and shared Web bundle; native
+capture is integrated through the Rust Native adapter.
+
+On Windows, run network executables from the stable Cargo output or a fixed
+`CARGO_TARGET_DIR`, so the firewall does not prompt again for each new
+executable path. [Verification entrypoints](../../CONTRIBUTING.md#verification-entrypoints)
+list the normal checks.
+
+## Packaging
+
+The [distribution workflow](../../docs/deployment.md#build-host) owns platform
+prerequisites, App assembly and candidate checks. Packaging uses the built Rust
+App, sibling `web/` tree, `REVISION`, licenses and the optional pinned
+`runtime/tunnel/cloudflared` helper. On macOS these live inside
+`Piik App.app/Contents/MacOS`; move the whole bundle when installing it.
+
+App packages contain no optional input SDKs or drivers; the
+[gamepad setup guide](../../docs/guide/remote-control.md#gamepads) and the
+[Native platform owner](../../prototype/channel-native/README.md) cover their
+installation.
+
+### Desktop Icons
+
+The Windows x64 App build embeds the shared Piik ICO through the
+[channel-server build script](../../prototype/channel-server/build.rs).
+Linux packages include the standard `share/applications` desktop entry and
+hicolor icon. macOS packages include `Piik App.app` with an ICNS resource,
+the App executable and its helpers. For terminal use, the executable is
+`"Piik App.app/Contents/MacOS/piik-app"`.
+
+The editable badge is [public/favicon.svg](../../public/favicon.svg).
+Export it at 16/24/32/48/64/128/256 px as PNG entries in `cmd/piik-app/piik.ico`;
+the package builder derives Linux and macOS icons from those entries. The
+website exports come from the same SVG and are updated by hand:
+`public/favicon.png` at 96 px, and `public/favicon.ico` with 16/32/48 px
+entries. Render the SVG at each target size so its small-icon styling applies,
+and check the small sizes on light and dark backgrounds.
+
+## Checks
+
+Use the [shared Rust/Browser checks](../../prototype/channel-server/README.md#checks)
+and [Native checks](../../prototype/channel-native/README.md#checks). Their
+finite runners own isolated profiles, test data, processes and cleanup.

@@ -1,0 +1,1148 @@
+use super::*;
+use anyhow::{ensure, Context as _};
+use futures_util::{stream, Sink};
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+#[path = "core_burst.rs"]
+mod core_burst;
+use core_burst::CoreBurst;
+
+pub(super) fn create_from_fixture(policy: &RoomState) -> RoomInstall {
+    let room = NewRoom::from_summary(&RoomSummary::from_policy(policy), None, None, None);
+    RoomInstall::Create(room, policy.creator_id)
+}
+
+fn frames(events: &[Event]) -> Result<Vec<String>> {
+    let mut images = piik_channel_core::wire_images::StateImageEncoder::default();
+    events
+        .iter()
+        .map(|e| images.encode(e).map_err(Into::into))
+        .collect()
+}
+
+#[tokio::test]
+async fn restored_host_catalog_preserves_event_order_and_expired_carrier_authority() -> Result<()> {
+    let mut core = CoreBurst::new()?;
+    core.browse_catalog()?;
+    let events = core.recovery()?;
+    let texts = frames(&events)?;
+    let charged: usize = texts
+        .iter()
+        .map(|text| text.len() + std::mem::size_of::<Incoming>())
+        .sum();
+    let host_inputs = events
+        .iter()
+        .filter(|e| matches!(e, Event::HostInput { .. }))
+        .count();
+    ensure!(events.len() == 97 && host_inputs == 32);
+    let restored = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::State { state } => Some(state),
+            _ => None,
+        })
+        .context("missing restored catalog")?;
+    ensure!(restored.channel.rooms.len() == 32);
+    ensure!(
+        restored.channel.rooms.iter().all(|room| {
+            room.reads()
+                && room.reading
+                && room.available
+                && room.picture.as_ref().is_some_and(|picture| {
+                    picture.len() >= piik_channel_core::wire::IDENTITY_IMAGE_URL_BYTES - 3
+                })
+        }),
+        "restored catalog lost an authorized maximum-size room picture"
+    );
+    ensure!(
+        texts
+            .iter()
+            .map(|text| text.matches("data:image/png;base64,").count())
+            .sum::<usize>()
+            == 32
+    );
+    let mut reader = stream::iter(texts.into_iter().map(|s| Ok(Message::Text(s.into()))))
+        .chain(stream::pending());
+    let (tx, mut rx) = mpsc::channel(SIGNALING_QUEUE_BYTES / std::mem::size_of::<Incoming>() + 1);
+    let mut reading = Box::pin(read_messages(&mut reader, tx));
+    let terminal = match futures_util::poll!(&mut reading) {
+        Poll::Pending => "pending",
+        Poll::Ready(Ok(())) => "carrier_end",
+        Poll::Ready(Err(error)) => return Err(error),
+    };
+    let queued = rx.len();
+    let mut decoded = piik_channel_core::wire_images::StateImageDecoder::default();
+    let mut semaphore = None;
+    let mut peak = 0;
+    for (index, expected) in events.iter().take(queued).enumerate() {
+        let incoming = rx.recv().await.context("missing queued Core event")?;
+        if semaphore.is_none() {
+            let budget = incoming._budget.semaphore().clone();
+            peak = SIGNALING_QUEUE_BYTES + std::mem::size_of::<Incoming>()
+                - budget.available_permits();
+            semaphore = Some(budget);
+        }
+        ensure!(
+            serde_json::to_value(decoded.decode(&incoming.text).map_err(anyhow::Error::msg)?)?
+                == serde_json::to_value(expected)?,
+            "Core event order changed at {index}"
+        );
+    }
+    drop(reading);
+    drop(rx);
+    let returned = semaphore.as_ref().is_none_or(|s| {
+        s.available_permits() == SIGNALING_QUEUE_BYTES + std::mem::size_of::<Incoming>()
+    });
+    ensure!(returned);
+    ensure!(
+        peak == charged,
+        "raw input budget did not track all queued frames"
+    );
+    ensure!(queued==events.len() && terminal=="pending", "raw queue interrupted legitimate Core restore: admitted {queued}/{} events; aggregate {charged} bytes exceeds chosen budget {}",events.len(),SIGNALING_QUEUE_BYTES);
+    // A queued authentic Welcome must not revive an already expired carrier.
+    let welcome = events
+        .iter()
+        .find(|e| matches!(e, Event::Welcome { .. }))
+        .unwrap()
+        .clone();
+    let state = match &welcome {
+        Event::Welcome { state, .. } => state.clone(),
+        _ => unreachable!(),
+    };
+    let mut native = session(&mut core, state);
+    let mut source = stream::iter(
+        frames(&[welcome])?
+            .into_iter()
+            .map(|s| Ok(Message::Text(s.into()))),
+    );
+    let (sender, mut messages) = mpsc::channel(2);
+    read_messages(&mut source, sender).await?;
+    let (_carrier, ended) = watch::channel(Some(
+        Instant::now() - SIGNALING_IDLE_TIMEOUT - Duration::from_millis(1),
+    ));
+    let mut stopping = Box::pin(std::future::pending::<()>());
+    let mut writer = RecordedSink::default();
+    let outcome = time::timeout(
+        Duration::from_secs(1),
+        native.connected_messages(&mut writer, &mut messages, ended, &mut stopping),
+    )
+    .await?;
+    let retained = native.live.is_some();
+    native.release().await?;
+    ensure!(
+        !outcome? && retained && writer.messages.is_empty(),
+        "queued Welcome revived expired carrier authority"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_native_limit_rechecks_a_verified_holder_and_reports_one_refusal() -> Result<()> {
+    use piik_channel_core::{attachment::AttachmentDescriptor, file_room::FilePlan, wire::Request};
+    let mut core = CoreBurst::new()?;
+    let mut state = core
+        .recovery()?
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Welcome { state, .. } => Some(state),
+            _ => None,
+        })
+        .context("missing current Welcome")?;
+    let recipient = state
+        .sessions
+        .iter()
+        .find(|s| s.id != core.session)
+        .context("missing recipient")?;
+    let plan = FilePlan {
+        author_id: recipient.user_id,
+        room_id: core.room_ids[0].clone(),
+        message_seq: 1,
+        attachment: AttachmentDescriptor {
+            id: Uuid::new_v4(),
+            name: "held.bin".into(),
+            size: 1,
+            media_type: String::new(),
+            sha256: "0".repeat(64),
+        },
+        source_id: Some(core.session),
+        upstream: None,
+        downstream: vec![recipient.id],
+        receiving: false,
+    };
+    state.files = vec![
+        plan.clone(),
+        FilePlan {
+            author_id: core.user,
+            message_seq: 2,
+            ..plan.clone()
+        },
+    ];
+    let mut native = session(&mut core, state);
+    let mut writer = RecordedSink::default();
+    native.set_forwarding_limit(Some(0), &mut writer).await?;
+    native.set_forwarding_limit(Some(0), &mut writer).await?;
+    let declines: Vec<_> = writer
+        .messages
+        .iter()
+        .filter_map(|message| Request::parse(message.to_text().ok()?).ok())
+        .filter_map(|request| match request.command {
+            Command::ByteBranchRefused {
+                room_id,
+                target: piik_channel_core::wire::ByteBranchTarget::File { message_seq, attachment_id, source_id },
+                downstream_id,
+            } => Some((
+                room_id,
+                message_seq,
+                attachment_id,
+                source_id,
+                downstream_id,
+            )),
+            _ => None,
+        })
+        .collect();
+    ensure!(
+        declines
+            == [(
+                plan.room_id.clone(),
+                1,
+                plan.attachment.id,
+                core.session,
+                plan.downstream[0]
+            )]
+    );
+    writer.messages.clear();
+    native.set_forwarding_limit(None, &mut writer).await?;
+    ensure!(writer.messages.iter().all(|message| !message
+        .to_text()
+        .unwrap_or("")
+        .contains("byte_branch_refused")));
+    native.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_end_and_snapshot_preserve_a_pending_screen() -> Result<()> {
+    use piik_channel_core::wire::{PublicationInfo, Request};
+
+    let mut core = CoreBurst::new()?;
+    let mut state = core.recovery()?.into_iter().find_map(|event| match event {
+        Event::Welcome { state, .. } => Some(state),
+        _ => None,
+    }).context("missing current Welcome")?;
+    let pending = Uuid::new_v4();
+    let orphan = Uuid::new_v4();
+    let voice = Uuid::new_v4();
+    let remote = Uuid::new_v4();
+    let other = state.sessions.iter().find(|s| s.id != core.session).context("missing peer")?;
+    for (id, room, session_id, user_id, kind) in [
+        (pending, 0, core.session, core.user, Kind::Screen),
+        (orphan, 1, core.session, core.user, Kind::Screen),
+        (voice, 0, core.session, core.user, Kind::Voice),
+        (remote, 0, other.id, other.user_id, Kind::Screen),
+    ] {
+        state.publications.push(PublicationInfo {
+            id, session_id, kind, room_id: core.room_ids[room].clone(), user_id,
+            paused: false, screen: None, video_settings: None, audience: vec![],
+        });
+    }
+    let mut native = session(&mut core, state.clone());
+    let mut writer = RecordedSink::default();
+    let (result, caller) = oneshot::channel();
+    native.pending_captures.insert("replacement".into(), PendingCapture::External(PrepareExternal {
+        publication_id: pending, room_id: core.room_ids[0].clone(), replaces: None, offer: String::new(), result,
+    }));
+    let live = native.live.as_mut().unwrap();
+    for publication_id in [pending, voice, remote] {
+        process_peer(
+            NativeEvent::CaptureEnded { publication_id, error: None },
+            &mut live.commands, &live.pairs, &live.room, &live.peers, &native.pending_captures, &mut writer,
+        ).await?;
+    }
+    ensure!(writer.messages.is_empty(), "an end retired a protected or unrelated publication");
+    // A snapshot also makes the session signal for the pairs it names, in a number that
+    // follows their discovery. The subject here is what it unpublishes.
+    let unpublished = |writer: &RecordedSink| -> Result<Vec<Uuid>> {
+        let mut ids = Vec::new();
+        for frame in &writer.messages {
+            let request = Request::parse(frame.to_text()?).map_err(|(_, code)| anyhow!(code))?;
+            if let Command::Unpublish { publication_id, successor_watch_id } = request.command {
+                ensure!(successor_watch_id.is_none());
+                ids.push(publication_id);
+            }
+        }
+        Ok(ids)
+    };
+    native.state(state.clone(), &mut writer, BTreeSet::new()).await?;
+    ensure!(unpublished(&writer)? == [orphan]);
+    drop(caller);
+    state.publications.retain(|p| p.id != orphan);
+    native.state(state, &mut writer, BTreeSet::new()).await?;
+    ensure!(unpublished(&writer)? == [orphan, pending]);
+    native.release().await
+}
+
+#[derive(Default)]
+struct RecordedSink {
+    messages: Vec<Message>,
+    block_after: Option<usize>,
+    blocked: Arc<tokio::sync::Notify>,
+}
+impl Sink<Message> for RecordedSink {
+    type Error = tokio_tungstenite::tungstenite::Error;
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        if self.block_after.is_some_and(|n| self.messages.len() >= n) {
+            self.blocked.notify_one();
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+    fn start_send(
+        mut self: Pin<&mut Self>,
+        message: Message,
+    ) -> std::result::Result<(), Self::Error> {
+        self.messages.push(message);
+        Ok(())
+    }
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_close(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+}
+fn session(core: &mut CoreBurst, state: Snapshot) -> Session {
+    let (commands, received) = mpsc::channel(64);
+    Session {
+        release_error: None,
+        ingress: signaling_budget(),
+        turn: None,
+        local_slots: None,
+        forwarding_limit: None,
+        service_admission: None,
+        config: Config {
+            url: "ws://owned.invalid".into(),
+            origin: "http://owned.invalid".into(),
+            name: "Owned Native host".into(),
+            owner_key: None,
+            credential: Some(core.credential.clone()),
+            server_udp: None,
+        },
+        files: vec![],
+        live: Some(Live {
+            room_open_failures: Default::default(),
+            forwarding_budget: Default::default(),
+            session: core.session,
+            room: RoomTurns {
+                local: core.session,
+                rooms: Rooms::with_execution(
+                    std::mem::take(&mut core.hosts),
+                    Arc::new(tokio::sync::Semaphore::new(2)),
+                ),
+                snapshot: watch::channel(Some(state)).0,
+            },
+            peers: NativePeers::new(core.session, vec![], commands),
+            commands: received,
+            offline_candidates: Vec::new(),
+            pairs: BTreeSet::new(),
+        }),
+        hosting: None,
+        opening: BTreeMap::new(),
+        #[cfg(feature = "capture")]
+        retained: Default::default(),
+        pending_captures: BTreeMap::new(),
+        snapshot_job: None,
+        room_discovery: None,
+    }
+}
+fn addressed_input(core: &mut CoreBurst, index: usize, name: &str) -> Result<Event> {
+    let e = core.update_room(index, name);
+    ensure!(
+        !e.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Reply { .. })),
+        "room confirmation preceded actual Host storage"
+    );
+    e.events
+        .into_iter()
+        .find_map(|(to, e)| {
+            (to == core.connection && matches!(e, Event::HostInput { .. })).then_some(e)
+        })
+        .context("missing actual HostInput")
+}
+
+#[tokio::test]
+async fn cancelled_release_keeps_snapshot_join_without_repolling_closed_peers() -> Result<()> {
+    let mut core = CoreBurst::new()?;
+    let state = core
+        .recovery()?
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Welcome { state, .. } => Some(state),
+            _ => None,
+        })
+        .context("missing current Welcome")?;
+    let mut native = session(&mut core, state);
+    let live = native.live.as_mut().unwrap();
+    let authority = live.room.snapshot.subscribe();
+    let (hold, worker) = std::sync::mpsc::channel();
+    let (entered_room, started_room) = oneshot::channel();
+    live.room.rooms.post(&core.room_ids[0], true, true, move |_| {
+        let _ = entered_room.send(());
+        worker.recv_timeout(Duration::from_secs(3))?;
+        Ok(Box::new(|_, _| Ok(vec![])))
+    })?;
+    time::timeout(Duration::from_secs(2), started_room).await??;
+    {
+        let mut releasing = std::pin::pin!(native.release());
+        ensure!(futures_util::poll!(&mut releasing).is_pending());
+        ensure!(authority.borrow().is_none(), "room authority survived release while a room worker is held");
+    }
+    hold.send(())?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (entered, started) = oneshot::channel();
+    // Control only the blocking I/O wait; Session release and NativePeers are real.
+    native.snapshot_job = Some(SnapshotJob {
+        cancel: cancel.clone(),
+        task: tokio::task::spawn_blocking(move || {
+            let directory = tempfile::tempdir().expect("snapshot directory");
+            let _ = entered.send(directory.path().to_owned());
+            let _ = blocked.recv_timeout(Duration::from_secs(3));
+        }),
+    });
+    let directory = time::timeout(Duration::from_secs(2), started).await??;
+    time::timeout(Duration::from_secs(2), async {
+        loop {
+            {
+                let releasing = native.release();
+                tokio::pin!(releasing);
+                ensure!(futures_util::poll!(&mut releasing).is_pending());
+            }
+            if native.live.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    ensure!(cancel.load(Ordering::Acquire));
+    ensure!(directory.exists());
+    ensure!(native
+        .snapshot_job
+        .as_ref()
+        .is_some_and(|job| !job.task.is_finished()));
+    release.send(())?;
+    time::timeout(Duration::from_secs(2), native.release()).await??;
+    ensure!(native.live.is_none() && native.snapshot_job.is_none());
+    ensure!(!directory.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_room_commit_precedes_reply_and_stop_discards_queued_work() -> Result<()> {
+    let mut core = CoreBurst::new()?;
+    let recovery = core.recovery()?;
+    let state = recovery
+        .iter()
+        .find_map(|e| {
+            if let Event::Welcome { state, .. } = e {
+                Some(state.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    // Settle real recovery sync before moving the same stored hosts to Native.
+    core.settle(piik_channel_core::Effects {
+        events: recovery.into_iter().map(|e| (core.connection, e)).collect(),
+        ..Default::default()
+    })?;
+    let mut native = session(&mut core, state);
+    let mut sink = RecordedSink::default();
+    let Event::HostInput { room_id, mut input } = addressed_input(&mut core, 0, "Future action")? else {
+        unreachable!()
+    };
+    let revision = input.revision;
+    let binding = input.binding_id;
+    input.action = piik_channel_core::host::HostAction::Unknown;
+    native.event(Event::HostInput { room_id: room_id.clone(), input }, &mut sink).await?;
+    ensure!(sink.messages.len() == 1);
+    let unsupported = piik_channel_core::wire::Request::parse(sink.messages.pop().unwrap().to_text()?)
+        .map_err(|e| anyhow!("parse unsupported {e:?}"))?;
+    ensure!(matches!(&unsupported.command, Command::HostUnsupported { room_id: target, binding_id, revision: rev }
+        if target == &room_id && *binding_id == binding && *rev == revision));
+    let refused = core.authority.handle(core.connection, unsupported, core.now);
+    ensure!(refused.events.iter().any(|(_, event)| matches!(event, Event::Reply {
+        request_id, result: ReplyResult::Error { code }, ..
+    } if request_id == "owned-update-0" && code == "unsupported")));
+    let first = addressed_input(&mut core, 0, "Committed before reply")?;
+    ensure!(core.stored_name(0)? == "Owned room 0");
+    native.event(first, &mut sink).await?;
+    ensure!(core.stored_name(0)? == "Committed before reply");
+    ensure!(sink.messages.len() == 1);
+    let request = piik_channel_core::wire::Request::parse(sink.messages[0].to_text()?)
+        .map_err(|e| anyhow!("parse output {e:?}"))?;
+    ensure!(matches!(request.command, Command::HostOutput { .. }));
+    let confirmed = core
+        .authority
+        .handle(core.connection, request, core.now + 1);
+    ensure!(confirmed.events.iter().any(|(_,e)|matches!(e,Event::Reply{request_id:id,result:ReplyResult::Done,..}if id=="owned-update-0")),"actual HostOutput did not confirm stored update");
+    let inputs = vec![
+        addressed_input(&mut core, 1, "Committed but carrier blocked")?,
+        addressed_input(&mut core, 2, "Must remain queued")?,
+    ];
+    let texts = frames(&inputs)?;
+    let mut reader = stream::iter(texts.into_iter().map(|s| Ok(Message::Text(s.into()))))
+        .chain(stream::pending());
+    let (tx, mut incoming) = mpsc::channel(64);
+    let mut reading = Box::pin(read_messages(&mut reader, tx));
+    ensure!(matches!(futures_util::poll!(&mut reading), Poll::Pending));
+    // Preserve actual incoming permits, including the one held across business work.
+    let first = incoming.recv().await.unwrap();
+    let budget = first._budget.semaphore().clone();
+    let second = incoming.recv().await.unwrap();
+    let (qtx, mut queue) = mpsc::channel(2);
+    qtx.send(first).await.map_err(|_| anyhow!("queue closed"))?;
+    let mut blocked = RecordedSink {
+        block_after: Some(1),
+        ..Default::default()
+    };
+    let notice = blocked.blocked.clone();
+    let (stop, stopped) = oneshot::channel();
+    let mut stopping = Box::pin(async {
+        let _ = stopped.await;
+    });
+    let join = Command::Join {
+        snapshot_form: Default::default(),
+        version: piik_channel_core::PRODUCT_VERSION,
+        name: "Owned".into(),
+        credential: None,
+        owner_key: None,
+        session_id: None,
+        can_use_peer_transport: true,
+        can_prepare_udp: false,
+        can_receive_video_layers: false,
+    };
+    write(&mut blocked, &join, None).await?;
+    let (_carrier, carrier_end) = watch::channel(None);
+    {
+        let mut work = Box::pin(native.connected_messages(
+            &mut blocked,
+            &mut queue,
+            carrier_end,
+            &mut stopping,
+        ));
+        tokio::select! {_=notice.notified()=>{},result=&mut work=>anyhow::bail!("business ended before blocked HostOutput: {result:?}"),_=time::sleep(Duration::from_secs(2))=>anyhow::bail!("HostOutput did not reach blocked writer")};
+        // The second room arrives after Session has entered the blocked wire write.
+        qtx.send(second)
+            .await
+            .map_err(|_| anyhow!("queue closed"))?;
+
+        ensure!(core.stored_name(1)? == "Committed but carrier blocked");
+        ensure!(core.stored_name(2)? == "Owned room 2");
+        stop.send(()).unwrap();
+        ensure!(time::timeout(Duration::from_secs(1), &mut work).await??);
+    }
+    ensure!(
+        blocked.messages.len() == 1,
+        "queued storage work or uncommitted reply escaped stop"
+    );
+    drop(queue);
+    drop(reading);
+    drop(incoming);
+    ensure!(budget.available_permits() == SIGNALING_QUEUE_BYTES + std::mem::size_of::<Incoming>());
+    native.release().await?;
+    // Reopen from actual committed SQLite policy; no optimistic confirmation required.
+    let persisted = core.stored_name(1)?;
+    ensure!(persisted == "Committed but carrier blocked");
+    ensure!(core.stored_name(2)? == "Owned room 2");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_release_finishes_sibling_storage_and_returns_first_error() -> Result<()> {
+    let mut core = CoreBurst::new()?;
+    let state = core
+        .recovery()?
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Welcome { state, .. } => Some(state),
+            _ => None,
+        })
+        .context("missing Welcome")?;
+    let mut native = session(&mut core, state);
+    let rooms = &mut native.live.as_mut().unwrap().room.rooms;
+    let (entered, started) = oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let (settled, receipt) = oneshot::channel();
+
+    rooms.post(&core.room_ids[1], true, false, move |host| {
+        let _ = entered.send(());
+        wait.recv_timeout(Duration::from_secs(4))?;
+        host.as_mut().context("missing sibling")?.delete_data()?;
+        Ok(Box::new(move |_, _| {
+            let _ = settled.send(());
+            Ok(vec![])
+        }))
+    })?;
+    started.await?;
+    let id = core.room_ids[0].clone();
+    let path = core.paths[&id].clone();
+    let creator = core.user;
+    rooms.post(&core.room_ids[0], true, false, move |_| {
+        HostedRoom::open(&path, &id, creator)?;
+        anyhow::bail!("opened a file with an active room writer")
+    })?;
+    // Only the other room can publish a result while the sibling is held.
+    time::timeout(Duration::from_secs(2), async {
+        while rooms.finished.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    {
+        let mut closing = Box::pin(native.release());
+        ensure!(futures_util::poll!(&mut closing).is_pending());
+    }
+    resume.send(())?;
+    let error = time::timeout(Duration::from_secs(3), native.release())
+        .await?
+        .unwrap_err();
+    ensure!(error.is::<RoomStorageInUse>());
+    receipt.await?;
+    ensure!(native.live.is_none());
+    for id in &core.room_ids[..2] {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(core.paths[id].with_added_extension("lock"))?;
+        crate::hosted_room::try_lock_file(&lock)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_revocation_releases_reader() -> Result<()> {
+    struct NoReads;
+    impl crate::byte_delivery::Reader for NoReads {
+        fn read(&self, _: Uuid, _: u64, _: Option<usize>) -> Pin<Box<dyn std::future::Future<Output = Result<crate::byte_delivery::ReadResult>> + Send + '_>> {
+            panic!("no watch demand")
+        }
+    }
+    let (_core, mut native, _dir, _status, _event) = room_review_session()?;
+    let live = native.live.as_ref().unwrap();
+    let first = Uuid::new_v4();
+    let reader = Arc::new(NoReads);
+    let retired = Arc::downgrade(&reader);
+    live.peers.register_watch_reader(first, reader).await?;
+    assert!(retired.upgrade().is_some());
+    HostCommand::RevokeWatchReader { resource_id: first }.unavailable(Some(live)).await;
+    // The actor takes its inputs in order, so this registration follows the revocation.
+    live.peers.register_watch_reader(Uuid::new_v4(), Arc::new(NoReads)).await?;
+    assert!(retired.upgrade().is_none());
+    native.release().await
+}
+
+fn room_review_session() -> Result<(
+    CoreBurst,
+    Session,
+    tempfile::TempDir,
+    watch::Receiver<Option<Result<(), String>>>,
+    Event,
+)> {
+    let mut core = CoreBurst::new()?;
+    let welcome = core
+        .recovery()?
+        .into_iter()
+        .find(|e| matches!(e, Event::Welcome { .. }))
+        .context("missing state")?;
+    let Event::Welcome { state, .. } = &welcome else {
+        unreachable!()
+    };
+    let state = state.clone();
+    let identity = (state.channel.id, core.user);
+    let mut native = session(&mut core, state);
+    let dir = tempfile::tempdir()?;
+    let (ready, status) = watch::channel(None);
+    let (_sender, commands) = mpsc::channel(4);
+    native.hosting = Some(Hosting {
+        preparation: None,
+        directory: dir.path().into(),
+        identity,
+        ready,
+        commands,
+        desktop: None,
+    });
+    Ok((core, native, dir, status, welcome))
+}
+
+async fn receive_one_room(native: &mut Session, sink: &mut RecordedSink) -> Result<()> {
+    let done = time::timeout(
+        Duration::from_secs(3),
+        native.live.as_mut().unwrap().room.rooms.finished.recv(),
+    )
+    .await?
+    .context("room stopped")?;
+    native.finish_room(done, Some(sink)).await
+}
+
+#[tokio::test]
+async fn media_cleanup_clears_saved_copy_without_notifying_its_other_writer() -> Result<()> {
+    use piik_channel_core::{
+        attachment::ImageRendition,
+        history::{HistoryRequest, HistoryResult, MessageDraft},
+        storage::Storage,
+        AttachmentDescriptor,
+    };
+    let (core, mut native, directory, _ready, _welcome) = room_review_session()?;
+    let a = core.room_ids[0].clone();
+    let b = core.room_ids[1].clone();
+    let live = native.live.as_mut().unwrap();
+    live.room.rooms.retain(|id, _| id == &a);
+    let mut view = live.room.snapshot.borrow().as_ref().unwrap().clone();
+    let current_writer = Uuid::new_v4();
+    let room = view
+        .channel
+        .rooms
+        .iter_mut()
+        .find(|room| room.id == b)
+        .unwrap();
+    room.delivery = Some(RoomDelivery {
+        host_session_id: current_writer,
+        binding_id: Uuid::new_v4(),
+    });
+    live.room.snapshot.send_replace(Some(view));
+    let local_path = directory.path().join("dormant.sqlite");
+    let policy = RoomState::new(
+        b.clone(),
+        "Dormant".into(),
+        Default::default(),
+        core.user,
+        RoomAccess::Public,
+        false,
+        None,
+    )
+    .map_err(anyhow::Error::msg)?;
+    drop(HostedRoom::create(&local_path, policy)?);
+    let file = AttachmentDescriptor {
+        id: Uuid::new_v4(),
+        name: "sample.gif".into(),
+        media_type: "image/gif".into(),
+        size: 6,
+        sha256: "a".repeat(64),
+    };
+    let draft = MessageDraft::new(
+        core.user,
+        "first".into(),
+        "kept".into(),
+        vec![file.clone()],
+        BTreeMap::from([(
+            file.id,
+            ImageRendition {
+                data: "R0lGODlh".into(),
+                media_type: "image/gif".into(),
+                original: false,
+                width: 1,
+                height: 1,
+            },
+        )]),
+        vec![],
+        None,
+        1,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut db = Storage::open_existing(&local_path).map_err(storage_error)?;
+    db.history(&HistoryRequest::Send {
+        room_id: b.clone(),
+        draft,
+    })
+    .map_err(anyhow::Error::msg)?;
+    drop(db);
+    native.files.push(RoomFile {
+        id: b.clone(),
+        path: local_path.clone(),
+        bootstrap: false,
+        name: String::new(),
+    });
+    let (answer, response) = oneshot::channel();
+    native.clear_media(answer);
+    let mut sink = RecordedSink::default();
+    for _ in 0..2 {
+        receive_one_room(&mut native, &mut sink).await?;
+    }
+    let report = response.await?.map_err(anyhow::Error::msg)?;
+    ensure!(report.cleared_rooms == 2 && report.failed_rooms == 0 && report.cache_failures == 0);
+    ensure!(sink
+        .messages
+        .iter()
+        .all(|msg| !msg.to_text().unwrap_or("").contains(&b)));
+    let mut db = Storage::open_existing(&local_path).map_err(storage_error)?;
+    let HistoryResult::Page { messages, .. } = db
+        .history(&HistoryRequest::Read {
+            room_id: b.clone(),
+            before: None,
+            inline_images: true,
+        })
+        .map_err(anyhow::Error::msg)?
+    else {
+        bail!("expected history")
+    };
+    ensure!(messages[0].message.inline_images.is_empty() && messages[0].message.text == "kept");
+    ensure!(!native.live.as_ref().unwrap().room.rooms.contains_key(&b));
+    native.release().await
+}
+
+#[tokio::test]
+async fn new_room_settings_rejection_precedes_installation() -> Result<()> {
+    let (core, mut native, dir, _ready, _welcome) = room_review_session()?;
+    let mut sink = RecordedSink::default();
+    for (setting, reason) in [
+        (serde_json::json!({"password": "a".repeat(129)}), "invalid_room_password"),
+        (serde_json::json!({"picture": "invalid"}), "invalid_identity_image"),
+    ] {
+        let id = Uuid::new_v4().to_string();
+        let mut room = serde_json::json!({"id":id,"name":"Fixture","icon":"couch","access":"private","hidden":false});
+        room.as_object_mut().unwrap().extend(setting.as_object().unwrap().clone());
+        let (reply, response) = oneshot::channel();
+        native.open_room(RoomInstall::Create(serde_json::from_value(room)?, core.user), reply)?;
+        receive_one_room(&mut native, &mut sink).await?;
+        ensure!(matches!(response.await?, Err(OpenRoomError::RejectedSettings(actual)) if actual == reason));
+        ensure!(!dir.path().join(format!("{id}.sqlite")).try_exists()?);
+        ensure!(!native.live.as_ref().unwrap().room.rooms.contains_key(&id));
+    }
+    native.release().await
+}
+
+#[tokio::test]
+async fn room_review_retired_ack_replies_only_to_the_original_opener() -> Result<()> {
+    let (core, mut native, _dir, _ready, _welcome) = room_review_session()?;
+    let id = Uuid::new_v4().to_string();
+    let policy = RoomState::new(
+        id.clone(),
+        "test".into(),
+        Default::default(),
+        core.user,
+        RoomAccess::Public,
+        false,
+        None,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut sink = RecordedSink::default();
+    let (reply, mut old) = oneshot::channel();
+    native.open_room(create_from_fixture(&policy), reply)?;
+    receive_one_room(&mut native, &mut sink).await?;
+    let registration = native.opening[&id].request_id.clone();
+    native
+        .route_event(
+            Event::HostBound {
+                room_id: id.clone(),
+                binding_id: Uuid::new_v4(),
+            },
+            &mut sink,
+        )
+        .await?;
+    receive_one_room(&mut native, &mut sink).await?;
+    let (resume, wait) = std::sync::mpsc::channel();
+    let (entered, started) = oneshot::channel();
+    native
+        .live
+        .as_mut()
+        .unwrap()
+        .room
+        .rooms
+        .post(&id, true, false, move |_| {
+            let _ = entered.send(());
+            wait.recv_timeout(Duration::from_secs(4))?;
+            Ok(Box::new(|_, _| Ok(vec![])))
+        })?;
+    started.await?;
+    native
+        .route_event(
+            Event::Reply { request_id: registration.clone(), room_id: None, result: ReplyResult::Done },
+            &mut sink,
+        )
+        .await?;
+    let state = native
+        .live
+        .as_ref()
+        .unwrap()
+        .room
+        .snapshot
+        .borrow()
+        .clone()
+        .unwrap();
+    native
+        .route_event(Event::State { state }, &mut sink)
+        .await?;
+    let (reply, mut new) = oneshot::channel();
+    native.open_room(create_from_fixture(&policy), reply)?;
+    resume.send(())?;
+    // Process the held turn, stale Ack, and replacement open before asking the new writer to bind.
+    for _ in 0..3 {
+        receive_one_room(&mut native, &mut sink).await?;
+    }
+    ensure!(
+        matches!(old.try_recv(),Ok(Err(code)) if code.reason()=="room_unavailable"),
+        "retired registration still owns the old opener"
+    );
+    ensure!(matches!(
+        new.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let next = native.opening[&id].request_id.clone();
+    ensure!(next != registration);
+    native
+        .route_event(
+            Event::HostBound {
+                room_id: id.clone(),
+                binding_id: Uuid::new_v4(),
+            },
+            &mut sink,
+        )
+        .await?;
+    native
+        .route_event(Event::Reply { request_id: next, room_id: None, result: ReplyResult::Done }, &mut sink)
+        .await?;
+    for _ in 0..2 {
+        receive_one_room(&mut native, &mut sink).await?;
+    }
+    ensure!(new.await?.map_err(anyhow::Error::msg)?.id == id);
+    native.release().await
+}
+
+#[tokio::test]
+async fn room_review_failing_reservation_releases_last_ready_waiter() -> Result<()> {
+    let (core, mut native, dir, ready, _welcome) = room_review_session()?;
+    let id = Uuid::new_v4().to_string();
+    let policy = RoomState::new(
+        id.clone(),
+        "other writer".into(),
+        Default::default(),
+        core.user,
+        RoomAccess::Public,
+        false,
+        None,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let _other_writer =
+        HostedRoom::create(&dir.path().join(format!("{id}.sqlite")), policy.clone())?;
+    let mut sink = RecordedSink::default();
+    let (reply, result) = oneshot::channel();
+    native.open_room(create_from_fixture(&policy), reply)?;
+    native
+        .route_event(
+            Event::HostBound {
+                room_id: core.room_ids[0].clone(),
+                binding_id: Uuid::new_v4(),
+            },
+            &mut sink,
+        )
+        .await?;
+    // Both turns are posted. Deliver the successful bind first, whichever task completed first.
+    let rooms = &mut native.live.as_mut().unwrap().room.rooms;
+    let a = rooms.finished.recv().await.unwrap();
+    let b = rooms.finished.recv().await.unwrap();
+    let (bind, failed) = if a.id == id { (b, a) } else { (a, b) };
+    native.finish_room(bind, Some(&mut sink)).await?;
+    ensure!(ready.borrow().is_none());
+    native.finish_room(failed, Some(&mut sink)).await?;
+    ensure!(result.await?.is_err());
+    ensure!(
+        matches!(&*ready.borrow(), Some(Ok(()))),
+        "last reservation disappeared without publishing ready"
+    );
+    native.release().await
+}
+
+#[tokio::test]
+async fn room_review_fresh_welcome_settles_saved_registration_when_open_fails() -> Result<()> {
+    let (core, mut native, dir, ready, mut welcome) = room_review_session()?;
+    let id = Uuid::new_v4().to_string();
+    let policy = RoomState::new(
+        id.clone(),
+        "stored".into(),
+        Default::default(),
+        core.user,
+        RoomAccess::Public,
+        false,
+        None,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut sink = RecordedSink::default();
+    let (reply, mut pending) = oneshot::channel();
+    native.open_room(create_from_fixture(&policy), reply)?;
+    receive_one_room(&mut native, &mut sink).await?;
+    ensure!(native.opening.contains_key(&id));
+    native.release().await?;
+    let _taken = HostedRoom::open(&dir.path().join(format!("{id}.sqlite")), &id, core.user)?;
+    let Event::Welcome { state, .. } = &mut welcome else {
+        unreachable!()
+    };
+    let mut entry = state.channel.rooms[0].clone();
+    entry.id = id.clone();
+    entry.creator_id = core.user;
+    state.channel.rooms = vec![entry];
+    native.route_event(welcome, &mut sink).await?;
+    ensure!(matches!(
+        pending.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    receive_one_room(&mut native, &mut sink).await?;
+    ensure!(matches!(pending.try_recv(),Ok(Err(code)) if code.reason()=="room_unavailable"));
+    ensure!(!native.opening.contains_key(&id) && matches!(&*ready.borrow(), Some(Ok(()))));
+    native.release().await
+}
+
+#[tokio::test]
+async fn confirmed_registration_replies_locally_after_its_carrier_disconnects() -> Result<()> {
+    let (mut core, mut native, _directory, _ready, _welcome) = room_review_session()?;
+    let id = core.room_ids[0].clone();
+    let summary = piik_channel_core::StoredRoomHost::open(&core.paths[&id])
+        .map_err(anyhow::Error::from_boxed)?
+        .summary();
+    let (result, reply) = oneshot::channel();
+    let writes = native.register_room(summary, None, false, OpeningReply::new(None, result, None));
+    let [(register, request_id)] = writes
+        .try_into()
+        .map_err(|_| anyhow!("expected one registration"))?;
+    let addressed = core.command(register, request_id.clone()).events;
+    let mut wire = RecordedSink::default();
+    let mut sync = None;
+    let mut confirmed = false;
+    for (to, event) in addressed {
+        if to != core.connection {
+            continue;
+        }
+        let bound = matches!(&event, Event::HostBound { room_id, .. } if room_id == &id);
+        let input = matches!(&event, Event::HostInput { room_id, .. } if room_id == &id);
+        let ack = matches!(&event, Event::Reply {request_id: returned, result: ReplyResult::Done, ..} if Some(returned) == request_id.as_ref());
+        native.route_event(event, &mut wire).await?;
+        if bound {
+            receive_one_room(&mut native, &mut wire).await?;
+        }
+        if input {
+            // Holding the preceding Sync completion keeps this room's Ack query queued.
+            sync = native
+                .live
+                .as_mut()
+                .unwrap()
+                .room
+                .rooms
+                .finished
+                .recv()
+                .await;
+        }
+        if ack {
+            confirmed = true;
+            break;
+        }
+    }
+    ensure!(confirmed && !native.opening.contains_key(&id));
+    native.live.as_mut().unwrap().room.disconnected();
+    native
+        .finish_room(sync.context("missing Core Sync")?, None)
+        .await?;
+    let queried = time::timeout(
+        Duration::from_secs(3),
+        native.live.as_mut().unwrap().room.rooms.finished.recv(),
+    )
+    .await?
+    .context("missing Ack query")?;
+    native.finish_room(queried, None).await?;
+    ensure!(native.live.as_ref().unwrap().room.rooms[&id]
+        .binding()
+        .is_some());
+    ensure!(reply.await?.map_err(anyhow::Error::msg)?.id == id);
+    native.release().await
+}
+
+#[tokio::test]
+async fn streamless_preparation_snapshot_follows_room_publication_and_binding() -> Result<()> {
+    use piik_channel_core::wire::{FlowBinding, PairInfo, PublicationInfo, UdpPreparation};
+    let (core, mut native, _directory, _ready, _welcome) = room_review_session()?;
+    let a = &core.room_ids[0];
+    let b = &core.room_ids[1];
+    let live = native.live.as_mut().unwrap();
+    let snapshot = live.room.snapshot.clone();
+    let mut view = snapshot.borrow().as_ref().unwrap().clone();
+    for room in &mut view.channel.rooms {
+        room.available = true;
+        room.can = vec![piik_channel_core::wire::Permission::Read];
+        room.delivery = Some(RoomDelivery { host_session_id: core.session, binding_id: Uuid::new_v4() });
+    }
+    let peer = Uuid::new_v4();
+    let screen = PublicationInfo {
+        id: Uuid::new_v4(), room_id: a.clone(), session_id: peer, user_id: core.user,
+        kind: Kind::Voice, screen: None, paused: false, audience: vec![], video_settings: None,
+    };
+    let other = PublicationInfo { id: Uuid::new_v4(), room_id: b.clone(), ..screen.clone() };
+    let pair = PairInfo {
+        id: Uuid::new_v4(), peer_id: peer, udp_preparation: Some(UdpPreparation::Available),
+        can_receive_video_layers: false, rooms: vec![a.clone(), b.clone()],
+        incoming: [&screen, &other].map(|publication| FlowBinding {
+            id: Uuid::new_v4(), publication_id: publication.id, input_flow_id: None,
+            presentation: false, selected: true,
+        }).into(), outgoing: vec![],
+    };
+    view.channel.rooms.iter_mut().find(|room| &room.id == b).unwrap().can.clear();
+    view.pairs = vec![pair];
+    view.publications = vec![screen.clone(), other.clone()];
+    snapshot.send_replace(Some(view.clone()));
+    let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let ice = crate::peer::IceServer {
+        urls: vec![format!("stun:{}", first.local_addr()?), format!("stun:{}", second.local_addr()?)],
+        username: String::new(), credential: String::new(),
+    };
+    live.peers.close().await?;
+    let (commands, events) = mpsc::channel(64);
+    live.peers = NativePeers::with_input(core.session, vec![ice], commands, snapshot.subscribe(), None, None);
+    let (updates, mut attempts) = watch::channel(Vec::new());
+    live.peers.observe_preparation(updates).await?;
+    live.commands = events;
+    live.pairs.insert(view.pairs[0].id);
+    live.peers.update(view.pairs.clone(), view.publications.clone(), vec![], vec![]).await?;
+    let attempts_json = serde_json::to_value(&*attempts.wait_for(|rows| !rows.is_empty()).await?)?;
+    ensure!(attempts_json.as_array().unwrap().len() == 1);
+    ensure!(attempts_json[0]["flowId"] == view.pairs[0].incoming[0].id.to_string());
+    ensure!(attempts_json[0]["publicationId"] == screen.id.to_string() && attempts_json[0]["state"] == "running");
+    let signal = piik_channel_core::wire::Signal {
+        udp: Some(piik_channel_core::wire::UdpSignal::Unavailable {}), candidate: None, description: None,
+        tracks: None, resync: None, exchange_id: None,
+    };
+    native.live.as_ref().unwrap().peers.signal(view.pairs[0].id, signal).await?;
+    time::timeout(Duration::from_secs(2), attempts.wait_for(|rows| {
+        serde_json::to_value(rows).is_ok_and(|rows| rows[0]["state"] == "unsuccessful")
+    })).await??;
+    let replacement = Uuid::new_v4();
+    snapshot.send_modify(|view| {
+        let room = view.as_mut().unwrap().channel.rooms.iter_mut().find(|room| &room.id == a).unwrap();
+        room.delivery.as_mut().unwrap().binding_id = replacement;
+    });
+    {
+        let latest = time::timeout(Duration::from_secs(2), attempts.wait_for(|rows| {
+            rows.iter().any(|row| row.binding_id == replacement)
+        })).await??;
+        ensure!(latest.len() == 1 && latest[0].room_id == *a && latest[0].publication_id == screen.id);
+    }
+    snapshot.send_modify(|view| {
+        view.as_mut().unwrap().channel.rooms.iter_mut().find(|room| &room.id == a).unwrap().can.clear();
+    });
+    time::timeout(Duration::from_secs(2), attempts.wait_for(|rows| rows.is_empty())).await??;
+    native.live.as_mut().unwrap().peers.close().await?;
+    Ok(())
+}

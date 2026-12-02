@@ -1,0 +1,14 @@
+Linux capture dependencies (not bundled)
+
+The Rust Linux capture adapter uses the distribution's GStreamer packages and
+communicates with XDG Desktop Portal through D-Bus. Piik does not redistribute
+these system libraries or services.
+
+GStreamer and its plugins carry the license and notices of each upstream
+component. The core project is LGPL-2.1-or-later; consult the installed distro
+packages for the exact plugin notices. Source and licensing information:
+https://gstreamer.freedesktop.org/documentation/frequently-asked-questions/licensing.html
+https://gstreamer.freedesktop.org/
+
+The runtime stack also depends on the host's Portal, PipeWire, and hardware
+encoder services. Those services are not part of the Piik App package.

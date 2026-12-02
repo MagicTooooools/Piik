@@ -1,0 +1,154 @@
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { z } from "zod";
+import { SiteManagement, type SiteManagementProps } from "../components/living/SiteManagement";
+import type { SiteBookmark } from "../lib/site-address";
+import { Btn } from "../components/living/primitives";
+import { ChannelSettingsDialog } from "../channel/components/ChannelSettingsDialog";
+import { Glyph } from "../ui/icons";
+import { useCopy } from "../ui/copy";
+import { openLauncherSite, siteEntryError, siteEntryURL } from "../lib/site-address";
+import { launcherPost } from "../lib/launcher-request";
+import "../components/living/site-bookmarks.css";
+
+const bookmarksSchema = z.object({ bookmarks: z.array(z.object({ id: z.string(), origin: z.string().url(), name: z.string() })) });
+
+type BookmarkView = {
+  bookmarks?: SiteBookmark[]; loadError: boolean; retry(): void;
+  open(site: SiteBookmark): void; manage(origin?: string): void; invitationForm: ReactNode;
+};
+
+/** Only the local launcher owns this directory and explicit main-window requests. */
+export function AppSiteBookmarks({ windowNavigation, entryURL, closeOnOpen = false, render, temporaryAddress, ...access }: {
+  windowNavigation: boolean; entryURL(target: string): string; closeOnOpen?: boolean; render?: (view: BookmarkView) => ReactNode;
+  temporaryAddress?: ReactNode;
+} & Omit<SiteManagementProps, "bookmarks" | "currentOrigin" | "onSave" | "onRemove" | "onOpen">) {
+  const { t } = useCopy();
+  const [entry] = useState(() => {
+    const hash = new URLSearchParams(location.hash.slice(1));
+    const startup = render && !access.ownedStartup && new URLSearchParams(location.search).get("start") === "1"
+      ? access.startupSite : undefined;
+    return { site: hash.get("site"), open: hash.get("open") ?? startup, startup };
+  });
+  const [bookmarks, setBookmarks] = useState<z.infer<typeof bookmarksSchema>["bookmarks"]>();
+  const [loadError, setLoadError] = useState(false);
+  const bookmarkRead = useRef<AbortController | null>(null);
+  const [address, setAddress] = useState(entry.open ?? "");
+  const [pending, setPending] = useState(() => entry.open ? siteEntryURL(entry.open)?.href : undefined);
+  const [openError, setOpenError] = useState<string>();
+  const [opening, setOpening] = useState(false);
+  const [management, setManagement] = useState<{ origin?: string }>();
+  const [bookmarkBusy, setBookmarkBusy] = useState(false);
+  const busy = bookmarkBusy || access.busy;
+  useEffect(() => {
+    const url = new URL(location.href);
+    if (entry.startup && url.searchParams.get("start") === "1") {
+      url.searchParams.delete("start");
+      history.replaceState(history.state, "", url);
+      void open(entry.startup);
+    } else if (entry.site || entry.open) {
+      history.replaceState(history.state, "", location.pathname + location.search);
+    }
+  }, [entry]);
+  const refreshBookmarks = useCallback(() => {
+    bookmarkRead.current?.abort();
+    const abort = new AbortController();
+    bookmarkRead.current = abort;
+    void fetch("/api/client-launcher/bookmarks", { cache: "no-store", signal: abort.signal })
+      .then(async response => { if (!response.ok) throw new Error(); return bookmarksSchema.parse(await response.json()); })
+      .then(result => {
+        if (abort.signal.aborted) return;
+        setBookmarks(result.bookmarks);
+        setLoadError(false);
+      })
+      .catch(() => { if (!abort.signal.aborted) setLoadError(true); });
+  }, []);
+  useEffect(() => {
+    refreshBookmarks();
+    window.addEventListener("focus", refreshBookmarks);
+    return () => {
+      window.removeEventListener("focus", refreshBookmarks);
+      bookmarkRead.current?.abort();
+    };
+  }, [refreshBookmarks]);
+  async function change(method: "POST" | "DELETE", body?: { id?: string; origin: string; name: string }, id?: string): Promise<void> {
+    if (busy) throw new Error("save_pending");
+    setBookmarkBusy(true);
+    try {
+      const response = method === "POST"
+        ? await launcherPost("bookmarks", body)
+        : await fetch(`/api/client-launcher/bookmarks${id ? `/${encodeURIComponent(id)}` : ""}`, {
+          method, headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined,
+        });
+      if (!response.ok) throw new Error(response.status === 409 ? "bookmark_exists" : (await response.json()).detail);
+      const result = bookmarksSchema.parse(await response.json());
+      bookmarkRead.current?.abort();
+      setBookmarks(result.bookmarks);
+      setLoadError(false);
+    } finally { setBookmarkBusy(false); }
+  }
+
+  function choose(value: string): void {
+    if (busy || opening) return;
+    const url = siteEntryURL(value);
+    setOpenError(undefined);
+    if (!url) { setOpenError(t("client.bookmarks.invalidAddress")); return; }
+    if (windowNavigation) setPending(url.href);
+    else void open(url.href);
+  }
+  function cancelNavigation(): void {
+    setPending(undefined);
+    setOpenError(undefined);
+  }
+  async function open(target = pending): Promise<void> {
+    if (!target || busy || opening) return;
+    setOpening(true); setOpenError(undefined);
+    try {
+      await openLauncherSite(entryURL(target));
+      setPending(undefined);
+      if (closeOnOpen && windowNavigation) window.close();
+    } catch (error) { setOpenError(t(siteEntryError(error instanceof Error && error.message, siteEntryURL(target)) ?? "client.bookmarks.openFailed")); }
+    finally { setOpening(false); }
+  }
+  const editor = bookmarks ? <SiteManagement {...access} busy={busy} bookmarks={bookmarks} initialOrigin={management?.origin}
+      currentOrigin={entry.site ? siteEntryURL(entry.site)?.origin : undefined}
+      onSave={draft => change("POST", draft)} onRemove={id => change("DELETE", undefined, id)} onOpen={choose} />
+      : loadError ? <div role="alert"><p>{t("client.bookmarks.loadFailed")}</p><Btn icon="refresh" title="common.retry" cap="common.retry" onClick={refreshBookmarks} /></div>
+      : <p role="status">{t("common.loading")}</p>;
+  const invitationForm = <>
+    <form className="lr-site-bookmark-open" onSubmit={event => { event.preventDefault(); choose(address); }}>
+      <label><span>{t("client.bookmarks.openInvitation")}</span>
+        <span className="lr-input"><Glyph name="link" size={18} /><input inputMode="url" required dir="ltr" autoComplete="off" autoCapitalize="none" spellCheck={false} disabled={busy || opening}
+          aria-label={t("client.bookmarks.invitationAddress")} placeholder="https://friends.example" value={address} onChange={event => setAddress(event.target.value)} /></span></label>
+      <Btn icon="arrowRight" type="submit" size={render ? undefined : "compact"} tone={render ? "primary" : undefined} title="client.connect.openSite" cap="client.bookmarks.open" busy={opening && !pending} disabled={busy || opening} />
+    </form>
+    {render && <p className="lr-launcher-invitation-hint">{t("client.launcher.invitationHint")}</p>}
+    {!pending && opening && <p role="status">{t("channel.siteEntry.checkingSite")}</p>}
+    {!pending && openError && <p role="alert">{openError}</p>}
+  </>;
+  return <>
+    {render ? render({ bookmarks, loadError, retry: refreshBookmarks,
+      open: site => choose(site.origin), manage: origin => setManagement({ origin }), invitationForm })
+      : <section className="c3-settings-dialog lr-site-bookmark-manager" data-app-shell aria-labelledby="site-bookmarks-title">
+        <header className="c3-settings-dialog-heading"><h2 id="site-bookmarks-title">{t("client.sites.title")}</h2></header>
+        <div className="lr-site-bookmark-body">
+          {temporaryAddress && <section className="c3-settings-panels">
+            <h3>{t("client.launcher.thisDevice")}</h3>
+            {temporaryAddress}
+          </section>}
+          {editor}<div className="c3-settings-panels lr-site-bookmark-entry">{invitationForm}</div>
+        </div>
+      </section>}
+    {render && management && <ChannelSettingsDialog title={t("client.sites.title")} closeDisabled={busy} onClose={() => setManagement(undefined)}>{editor}</ChannelSettingsDialog>}
+    {pending && <ChannelSettingsDialog compact closeDisabled={opening} title={t(windowNavigation ? "client.bookmarks.switchTitle" : "client.connect.openSite")} onClose={cancelNavigation}>
+      <div className="c3-settings-panels lr-site-bookmark-form"><strong className="lr-site-bookmark-target" dir="ltr">{new URL(pending).origin}</strong>
+        {opening ? <p role="status">{t("channel.siteEntry.checkingSite")}</p> : windowNavigation && <p>{t("client.bookmarks.switchHint")}</p>}
+        {openError && <p role="alert">{openError}</p>}
+        <div className="lr-site-bookmark-form-actions"><div>
+          <Btn icon="x" size="compact" title="common.cancel" cap="common.cancel" disabled={opening} onClick={cancelNavigation} />
+          <Btn icon="arrowRight" size="compact" tone="primary" title={windowNavigation ? "client.bookmarks.switchConfirm" : "client.connect.openSite"}
+            cap={windowNavigation ? "client.bookmarks.switchConfirm" : "client.connect.openSite"} busy={opening} disabled={busy || opening} onClick={() => void open()} />
+        </div></div>
+      </div>
+    </ChannelSettingsDialog>}
+  </>;
+}

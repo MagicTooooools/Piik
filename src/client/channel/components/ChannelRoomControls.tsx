@@ -1,0 +1,479 @@
+import { memberName } from "../member-name";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { SwitchItem } from "../../components/living/primitives";
+import { NumberControl } from "../../components/living/NumberControl";
+import { AudioBitrateControl } from "../../components/living/QualityPresets";
+import { Glyph } from "../../ui/icons";
+import { useCopy, type CopyKey } from "../../ui/copy";
+import { downloadBlob } from "../../lib/download";
+import { formatChatTranscript } from "../../lib/room-chat-export";
+import { can, type ChannelMessage, type ChannelUser, type ChannelRoom, type RoomCreationPolicy } from "../protocol";
+import { MAX_RELAY_CAPACITY, MAX_ROOM_PASSWORD_UNITS } from "../../../shared/core-limits";
+import { RoomCreationInterrupted, roomCreationPolicyFor, roomDraft, roomSettings, roomSettingsPatch, type RoomDraft } from "../room-creation";
+import { diagnoseChannelFact } from "../../ui/diagnosis";
+import { channelErrorPresentation } from "../../ui/error-presentation";
+import type { ChannelController } from "../types";
+import { ChannelAction } from "./ChannelAction";
+import { ChannelInlineConfirm } from "./ChannelInlineConfirm";
+import { ChannelSettingsDialog, ChannelSettingsError, ChannelSettingsTabs } from "./ChannelSettingsDialog";
+import { useSettingsAction } from "../../ui/use-settings-action";
+import { ChannelIdentityFields } from "./ChannelIdentity";
+import { ChannelDiagnosisHelp } from "../../components/ChannelDiagnosisHelp";
+import "./channel-room-controls.css";
+import { BackupControls, RoomRestoreResult } from "./BackupControls";
+import { roomRestoreRecovery, type RoomRestoreRecovery, type NativeRoomOpenReason } from "../hosting-api";
+import { messageAuthorName, userProfile } from "../presentation";
+import { fileSize, type AttachmentLimits } from "../attachments";
+import { protectRoomComposition, useRoomFormFocus } from "./room-form-interaction";
+import { readBrowserRoomPersistence } from "../browser-room-persistence";
+
+export function RoomChatExport({ messages, users }: { messages: readonly ChannelMessage[]; users: readonly Pick<ChannelUser, "id" | "name">[] }) {
+  const { t } = useCopy();
+  const hasText = messages.some(message => message.text);
+  return <section className="c3-room-transcript" aria-label={t("room.chat.title")}>
+    <p>{t("room.chat.exportNote")}</p>
+    {messages.length === 0 && <p role="status">{t("room.chat.nothingLoaded")}</p>}
+    <ChannelAction icon="save" quiet label={t("room.chat.export")}
+      disabled={!hasText} onClick={() => {
+        const text = formatChatTranscript(messages.filter(message => message.text).map(message => ({
+          occurredAt: message.time,
+          sender: { displayName: messageAuthorName(message, users) },
+          payload: { kind: "chat" as const, text: message.text },
+        })));
+        downloadBlob(new Blob([text], { type: "text/plain;charset=utf-8" }),
+          `piik-chat-${new Date().toISOString().replace(/[:.]/g, "-")}.txt`);
+      }} />
+  </section>;
+}
+
+function RoomForwardingDefault({ value, disabled, onChange }: { value: number; disabled: boolean; onChange(value: number): void }) {
+  const { t } = useCopy();
+  const label = t("room.relay.defaultLimit");
+  return <NumberControl value={value} min={1} max={MAX_RELAY_CAPACITY} step={1} unit={t(value === 1 ? "room.relay.route" : "room.relay.routes")}
+    name="relay-capacity" label={label} disabled={disabled} onChange={onChange} className="lr-door-group c3-relay-limit">
+    {input => <><div className="lr-quality-heading"><span className="lr-door-glyph"><Glyph name="branch" size={18} />
+      <span>{label}</span></span>{input}</div>
+      <p>{t("room.relay.defaultNote")}</p></>}
+  </NumberControl>;
+}
+
+export function ServiceTransit({ room, enabled, disabled, onChange }: {
+  room: ChannelRoom; enabled?: boolean; disabled: boolean; onChange(value: boolean): void;
+}) {
+  const { t } = useCopy();
+  const relay = room.serviceRelay;
+  if (!can(room, "manage") || !can(room, "read") || !room.available || !relay) return null;
+  return <section className="c3-room-relay">
+    <h4>{t("room.transit.title")}</h4>
+    <SwitchItem checked={enabled ?? relay.enabled} disabled={disabled} label={t("room.transit.allow")} onChange={onChange} />
+    <p>{t("room.transit.note")}</p>
+    {!relay.available && <p role="status">{t("room.transit.unavailable")}</p>}
+  </section>;
+}
+
+function RoomForm({ value, disabled, busy, imageBusy, onSave, onCancel, createLabel, children }: {
+  value: RoomDraft; disabled: boolean; busy: boolean; imageBusy: boolean; onSave(): Promise<unknown>; onCancel(): void;
+  createLabel?: string; children: ReactNode;
+}) {
+  const { t } = useCopy();
+  const restoreField = useRoomFormFocus(disabled || busy);
+  const canSave = !!value.name.trim() && !disabled && !busy && !imageBusy;
+  return <form className="c3-room-form" onKeyDownCapture={protectRoomComposition} onSubmit={event => {
+    event.preventDefault();
+    if (!canSave) return;
+    const restore = restoreField(event.currentTarget);
+    // A successful save closes or replaces this form.
+    void onSave().then(restore);
+  }}>
+    {children}
+    <div className="c3-form-actions"><ChannelAction icon="x" quiet label={t("room.action.cancel")} onClick={onCancel} />
+      <ChannelAction icon={createLabel ? "plus" : "check"} label={createLabel ?? t("room.action.save")}
+        primary type="submit" disabled={!canSave} busy={busy} /></div>
+  </form>;
+}
+
+export function roomHostingNoteKey(channel: ChannelController, room?: ChannelRoom): CopyKey {
+  const serverHosted = channel.state?.channel.hostingMode === "hosted";
+  if (room) {
+    if (serverHosted) return "room.hosting.server";
+    if (room.available && room.delivery?.hostSessionId === channel.sessionId && channel.sessionId) {
+      return "room.create.browserHostedNote";
+    }
+    return "room.hosting.creatorDevice";
+  }
+  if (serverHosted) return "room.create.serverHostedNote";
+  return channel.appConnected ? "room.create.appHostedNote" : "room.create.browserHostedNote";
+}
+
+export function RoomHostingNote({ channel, room }: { channel: ChannelController; room?: ChannelRoom }) {
+  const { t } = useCopy();
+  return t(roomHostingNoteKey(channel, room));
+}
+
+export function roomAccessNoteKey(access: RoomDraft["access"] | "invite_only"): CopyKey {
+  if (access === "invite_only") return "room.settings.inviteOnlyNote";
+  return access === "public" ? "room.settings.publicNote" : "room.settings.privateNote";
+}
+
+function RoomIdentityAndAccess({ room, value, onChange: change, inviteOnly, disabled, imageBusy, onImageBusyChange }: {
+  room?: ChannelRoom; value: RoomDraft; onChange(value: Partial<RoomDraft>): void; inviteOnly: boolean;
+  disabled: boolean; imageBusy: boolean; onImageBusyChange(value: boolean): void;
+}) {
+  const { t } = useCopy();
+  const { name, icon, access, hidden, password, removePassword } = value;
+  return <>
+    <ChannelIdentityFields name={name} icon={icon} label={t("room.settings.name")}
+      roomPicture={{ value: value.picture === undefined ? room?.picture ?? null : value.picture, onChange: picture => change({ picture }) }}
+      disabled={disabled} onName={name => change({ name })} onIcon={icon => change({ icon })} imageBusy={imageBusy} onImageBusyChange={onImageBusyChange} />
+    {inviteOnly ? <p>{t(roomAccessNoteKey("invite_only"))}</p> : <>
+      <fieldset className="lr-toggle c3-room-access" disabled={disabled}>
+        <legend className="visually-hidden">{t("room.settings.admission")}</legend>
+        {(["public", "private"] as const).map(value => <label key={value}>
+          <input type="radio" name="access" value={value} checked={access === value}
+            onChange={() => change({ access: value, password: "", removePassword: false })} />
+          <span><Glyph name={value === "public" ? "users" : "lock"} size={18} />
+            {value === "public" ? t("room.settings.public") : t("room.settings.private")}</span>
+        </label>)}
+      </fieldset>
+      <p>{t(roomAccessNoteKey(access))}</p>
+      {access === "private" && <div className="c3-private-options">
+        <label><span>{t("room.settings.optionalPassword")}</span><input className="c3-input" type="password"
+          maxLength={MAX_ROOM_PASSWORD_UNITS} autoComplete="new-password" value={password} disabled={disabled || removePassword}
+          placeholder={room?.hasPassword ? t("room.settings.keepPassword") : undefined}
+          onChange={event => change({ password: event.target.value })} /></label>
+        {room?.hasPassword && <label className="c3-check"><input type="checkbox" checked={removePassword} disabled={disabled}
+          onChange={event => { change({ removePassword: event.target.checked, password: "" }); }} />{t("room.settings.removePassword")}</label>}
+        <label className="c3-check"><input type="checkbox" checked={hidden} disabled={disabled} onChange={event => change({ hidden: event.target.checked })} />
+          {t("room.settings.hidden")}</label>
+      </div>}
+    </>}
+  </>;
+}
+
+/** Creation and management share the same form and modal surface. */
+export function ChannelRoomCreateDialog({ channel, initialName = "", initialInterruption = null, creationPolicy, onCreated, onClose }: {
+  channel: ChannelController; initialName?: string; initialInterruption?: RoomCreationInterrupted | null; creationPolicy: RoomCreationPolicy; onCreated(id: string): void; onClose(): void;
+}) {
+  const { t } = useCopy();
+  const { error, run } = useSettingsAction();
+  const [draft, setDraft] = useState<RoomDraft>(() => ({ ...roomDraft(), name: initialName }));
+  const input = useRef<HTMLInputElement>(null);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [copy, setCopy] = useState<{ file: File; retainedFileCount: number } | null>(null), [inspecting, setInspecting] = useState(false);
+  const [completed, setCompleted] = useState<"uncached" | "restored-uncached" | RoomRestoreRecovery | RoomCreationInterrupted | null>(initialInterruption);
+  const interrupted = completed instanceof RoomCreationInterrupted ? completed : null;
+  const [creating, setCreating] = useState(false);
+  const [restoreStarted, setRestoreStarted] = useState(false);
+  const connected = channel.connection === "connected";
+  const inviteOnly = creationPolicy === "invite_only";
+  const canRestore = creationPolicy !== "owner_only" && channel.state?.channel.hostingMode !== "hosted";
+  const busy = channel.pending.has("create-room");
+  const backupBusy = channel.pending.has("room-backup");
+  const canLoadCopy = connected && !busy && !backupBusy && !inspecting && !imageBusy;
+  const title = t("room.action.create");
+  const interruptedRoomId = interrupted?.roomId;
+  const recovered = interruptedRoomId && connected && channel.state?.channel.rooms.some(room =>
+    room.id === interruptedRoomId && can(room, "read") && room.available);
+  const disabled = !connected || busy || inspecting || (copy !== null && backupBusy);
+  const change = (fields: Partial<RoomDraft>) => setDraft(previous => ({ ...previous, ...fields }));
+  return <ChannelSettingsDialog title={title} compact error={error} onClose={onClose}>
+      <div className="c3-settings-panels">
+        {interrupted ? <div className="c3-backup-confirm">
+          <p role="status">{recovered ? t("room.create.recovered") : channelErrorPresentation(interrupted.message, t).message}</p>
+          {recovered && <ChannelAction icon="couch" primary label={t("room.create.openRecovered")} onClick={() => {
+            onCreated(interruptedRoomId);
+            onClose();
+          }} />}
+        </div> : completed ? <RoomRestoreResult onClose={onClose} unconfirmed={completed === "room_restore_unconfirmed"}
+          message={completed === "room_restore_unconfirmed" ? channelErrorPresentation(completed, t).message ?? ""
+            : t(completed === "room_restored_connection_failed" ? "room.create.reconnect"
+            : completed === "restored-uncached" ? "room.create.restoredUncached" : "room.create.createdUncached")} />
+        : <>
+        {creationPolicy === "owner_only" ? !restoreStarted && <div className="c3-backup-confirm">
+          <p role="status">{t("channel.previewPage.ownerCreatesRooms")}</p>
+          <ChannelAction icon="x" quiet label={t("room.action.cancel")} onClick={onClose} />
+        </div> : <>
+        <section className="c3-room-copy-load">
+          <input ref={input} type="file" accept=".zip,application/zip" hidden onChange={event => {
+            const file = event.currentTarget.files?.[0]; event.currentTarget.value = "";
+            if (!file || !canLoadCopy) return;
+            setInspecting(true);
+            void run(() => channel.inspectRoomCopy(file), ({ settings: info, retainedFileCount }) => {
+              setCopy({ file, retainedFileCount }); setDraft({ ...roomDraft(), ...info, name: info.name ?? initialName, icon: info.icon ?? "couch", access: "private", password: "", hidden: false });
+            }).finally(() => setInspecting(false));
+          }} />
+          <ChannelAction icon="arrowUp" quiet label={t("room.copy.load")}
+            disabled={!canLoadCopy} busy={inspecting} onClick={() => input.current?.click()} />
+          {copy && <><p>{copy.file.name}</p><p>{t("room.copy.retainedFileCount", { count: String(copy.retainedFileCount) })}</p><p>{t("room.copy.loadNote")}</p>
+            <ChannelAction icon="x" quiet label={t("room.copy.remove")} disabled={busy || backupBusy || inspecting} onClick={() => setCopy(null)} /></>}
+        </section>
+        <RoomForm value={draft} disabled={disabled} busy={creating} imageBusy={imageBusy}
+          createLabel={t(copy ? "room.copy.create" : "room.action.create")}
+          onCancel={onClose} onSave={() => { const settings = roomSettings(draft, inviteOnly); setCreating(true); return run(async () => {
+            try {
+              if (copy) return await channel.importRoomCopy(copy.file, settings);
+              return { roomId: await channel.createRoom(settings), cached: true };
+            }
+            catch (error) {
+              const recovery = error instanceof RoomCreationInterrupted ? error : copy && roomRestoreRecovery(error);
+              if (!recovery) throw error;
+              setCompleted(recovery);
+              return null;
+            }
+          }, result => { if (result) { onCreated(result.roomId); if (result.cached) onClose(); else setCompleted("uncached"); } }).finally(() => setCreating(false)); }}>
+          <p><RoomHostingNote channel={channel} /></p>
+          <RoomIdentityAndAccess value={draft} onChange={change} inviteOnly={inviteOnly} disabled={disabled}
+            imageBusy={imageBusy} onImageBusyChange={setImageBusy} />
+          <details className="c3-settings-details"><summary>{t("room.relay.default")}</summary>
+            <RoomForwardingDefault value={draft.relayCapacity} disabled={disabled} onChange={relayCapacity => change({ relayCapacity })} />
+          </details>
+        </RoomForm>
+        </>}
+        {(canRestore || restoreStarted) && <details className="c3-settings-details"><summary>{t("room.backup.restore")}</summary>
+          {inviteOnly && <p>{t("room.backup.inviteOnlyNote")}</p>}
+          <BackupControls onClose={onClose} available={canRestore} disabled={!canRestore || !connected || busy} busy={backupBusy} replacing={false}
+            onRecovery={setCompleted} onRestore={file => { setRestoreStarted(true); return channel.restoreRoomBackup(file); }} onRestored={result => {
+              if (!result) return;
+              onCreated(result.roomId);
+              if (result.cached) onClose(); else setCompleted("restored-uncached");
+            }} />
+        </details>}
+        </>}
+      </div>
+    </ChannelSettingsDialog>;
+}
+
+interface RoomSettingsProps {
+  channel: ChannelController; room: ChannelRoom; onClose(): void;
+  onDelete(deleteData: boolean): Promise<void>; deleteError?: string | null; deleting?: boolean;
+}
+/** One dialog instance manages the requested room independently of room navigation. */
+export function ChannelRoomSettingsDialog({ channel, room, onClose, onDelete, deleteError, deleting }: RoomSettingsProps) {
+  return <RoomSettings key={room.id} channel={channel} room={room} onClose={onClose}
+    onDelete={onDelete} deleteError={deleteError} deleting={deleting} />;
+}
+type RoomSettingsTask = "room" | "relay" | "data";
+
+function RoomCopyExport({ channel, roomId, includeFiles, disabled, busy }: {
+  channel: ChannelController; roomId: string; includeFiles: boolean; disabled: boolean; busy: boolean;
+}) {
+  const { t } = useCopy();
+  const { error, run } = useSettingsAction();
+  const [includeRoomInfo, setIncludeRoomInfo] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  return <section className="c3-backup-controls">
+    <h3>{t("room.copy.title")}</h3>
+    <p>{t("room.copy.exportNote")}</p>
+    <label className="c3-check"><input type="checkbox" checked={includeRoomInfo} disabled={disabled || busy}
+      onChange={event => setIncludeRoomInfo(event.target.checked)} />
+      {t("room.copy.includeSettings")}</label>
+    <ChannelAction icon="save" quiet label={t("room.copy.export")} disabled={disabled || busy} busy={exporting}
+      onClick={() => { setExporting(true); void run(signal => channel.exportRoomCopy(roomId, includeRoomInfo, includeFiles, signal), blob => downloadBlob(blob, "piik-room-copy.zip"))
+        .finally(() => setExporting(false)); }} />
+    <ChannelSettingsError error={error} />
+  </section>;
+}
+
+function RoomMemberAccess({ channel, roomId, userId, disabled }: {
+  channel: ChannelController; roomId: string; userId: string; disabled: boolean;
+}) {
+  const { t } = useCopy();
+  const { error, run } = useSettingsAction();
+  return <div className="c3-room-member">
+    <div className="c3-room-member-action">
+      <span>{memberName(userId, userProfile(channel.state, channel.profiles, userId)?.name, true)}</span>
+      <ChannelAction icon="x" quiet iconOnly danger label={t("room.settings.revokeAccess")} hint="hint-close"
+        busy={channel.pending.has(`revoke:${roomId}:${userId}`)} disabled={disabled}
+        onClick={() => { void run(() => channel.revokeRoomAccess(roomId, userId)); }} />
+    </div>
+    <ChannelSettingsError error={error} />
+    {error && <ChannelDiagnosisHelp diagnosis={{ topic: "manageRoom" }} />}
+  </div>;
+}
+
+function BrowserRoomPersistence() {
+  const { t } = useCopy();
+  const [persisted, setPersisted] = useState<boolean | null>();
+  useEffect(() => {
+    let current = true;
+    void readBrowserRoomPersistence().then(value => { if (current) setPersisted(value); });
+    return () => { current = false; };
+  }, []);
+  if (persisted === undefined) return null;
+  return <p role="status">{t(persisted === null ? "room.settings.browserStorageUnknown"
+    : persisted ? "room.settings.browserStoragePersistent" : "room.settings.browserStorageBestEffort")}</p>;
+}
+
+function NativeRoomOpenNotice({ channel, roomId, operator, serverHosted = false }: {
+  channel: ChannelController; roomId: string; operator: "app" | "domain"; serverHosted?: boolean;
+}) {
+  const { t } = useCopy();
+  const read = channel.nativeRoomOpenFailure;
+  const [reason, setReason] = useState<NativeRoomOpenReason>();
+  useEffect(() => {
+    const controller = new AbortController();
+    void read(roomId, operator, controller.signal).then(value => {
+      if (!controller.signal.aborted) setReason(value);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [read, roomId, operator]);
+  const diagnosis = reason && diagnoseChannelFact({ area: "roomOpen", failure: reason });
+  if (!diagnosis) return null;
+  return <div className="c3-settings-offline" role="status">
+    <strong>{t(operator === "app" ? "room.unopened.localOperator" : serverHosted ? "room.unopened.siteServer" : "room.unopened.domainOperator")}</strong>
+    <p>{t(diagnosis.message)} {diagnosis.next && t(diagnosis.next)}</p>
+  </div>;
+}
+
+function RoomSettings({ channel, room, onClose, onDelete, deleteError, deleting }: RoomSettingsProps) {
+  const { t } = useCopy();
+  const id = useId();
+  const { error, run } = useSettingsAction();
+  const cacheAction = useSettingsAction();
+  const historyAction = useSettingsAction();
+  const [draft, setDraft] = useState<Partial<RoomDraft>>({});
+  const networkPanel = useRef<HTMLElement>(null);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [task, setTask] = useState<RoomSettingsTask>(can(room, "manage") ? "room" : "relay");
+  const [backupAvailable, setBackupAvailable] = useState(false);
+  const [includeFiles, setIncludeFiles] = useState(true);
+  const [fileLimits, setFileLimits] = useState<AttachmentLimits | null>(null);
+  useEffect(() => {
+    let current = true; setBackupAvailable(false); setFileLimits(null);
+    if (task === "data" && can(room, "manage")) void channel.roomBackupAvailable(room.id).then(value => {
+      if (!current) return;
+      setBackupAvailable(value);
+      if (value) void channel.attachments.limits().then(limits => { if (current) setFileLimits(limits); }).catch(() => {});
+    });
+    return () => { current = false; };
+  }, [task, room.id, can(room, "manage"), room.delivery?.bindingId, channel.sessionId, channel.appConnected, channel.connection, channel.roomBackupAvailable, channel.attachments]);
+  const connected = channel.connection === "connected";
+  const site = channel.state?.channel;
+  const serverHosted = site?.hostingMode === "hosted";
+  const browserHostsRoom = can(room, "manage") && !!channel.sessionId && room.delivery?.hostSessionId === channel.sessionId;
+  const removable = can(room, "remove");
+  // The site deletes what it holds. A room on its maker's device is deleted there by its maker; anyone else only removes it from this site.
+  const deleteData = serverHosted || room.available && can(room, "manage");
+  const deleteQuestion = serverHosted ? "room.settings.confirmHostedDelete" :
+    deleteData ? "room.settings.confirmDelete" : "room.settings.confirmRemove";
+  const canPurge = can(room, "moderate");
+  const inviteOnly = !!site && roomCreationPolicyFor(site, room.creatorId) === "invite_only";
+  const openFailure = channel.roomOpenFailures.get(room.id);
+  const diagnosis = openFailure && diagnoseChannelFact({ area: "roomOpen", failure: openFailure });
+  const inspectNative = connected && can(room, "read") && !room.available && !!channel.self;
+  const available = connected && room.available;
+  const busy = channel.pending.has(`room:${room.id}`);
+  const backupBusy = channel.pending.has("room-backup");
+  const removing = channel.pending.has(`delete:${room.id}`);
+  const purging = channel.pending.has(`clear-history:${room.id}`);
+  const clearingCache = channel.pending.has(`clear-local-cache:${room.id}`);
+  const working = busy || removing;
+  const members = room.members?.filter(userId => userId !== room.creatorId) ?? [];
+  const [membersError, setMembersError] = useState(false);
+  useEffect(() => {
+    let current = true; setMembersError(false);
+    if (can(room, "manage") && room.members?.length) void channel.loadProfiles(room.members).catch(() => { if (current) setMembersError(true); });
+    return () => { current = false; };
+  }, [room.id, room.members, can(room, "manage"), channel.loadProfiles, channel.connection]);
+  const value = { ...roomDraft(room), ...draft };
+  const disabled = !available || working;
+  const change = (fields: Partial<RoomDraft>) => setDraft(previous => ({ ...previous, ...fields }));
+  const form = { value, disabled, busy, imageBusy, onCancel: onClose, onSave: () => {
+    const invalid = networkPanel.current?.querySelector<HTMLInputElement>("input:invalid");
+    if (invalid) {
+      setTask("relay");
+      requestAnimationFrame(() => invalid.reportValidity());
+      return Promise.resolve();
+    }
+    const changes = roomSettingsPatch(draft, room, inviteOnly);
+    return Object.keys(changes).length ? run(() => channel.updateRoom(room.id, changes), onClose) : Promise.resolve(onClose());
+  } };
+  const tasks = [
+    ...(can(room, "manage") || removable ? [{ value: "room", label: t("room.settings.roomTab"), icon: "couch" } as const] : []),
+    ...(can(room, "read") && can(room, "manage") ? [{ value: "relay", label: t("room.settings.connectionTab"), icon: "branch" } as const] : []),
+    ...(can(room, "read") || can(room, "manage") ? [{ value: "data", label: t("room.settings.recordsTab"), icon: "save" } as const] : []),
+  ];
+  const selected = tasks.some(value => value.value === task) ? task : tasks[0]?.value;
+  // One task is not a choice: its panel stands alone, without a tab strip.
+  const panel = (value: RoomSettingsTask) => tasks.length > 1 ? { role: "tabpanel", "aria-labelledby": `${id}-${value}-tab` } : {};
+  return <ChannelSettingsDialog title={room.name} caption={t("room.settings.title")} error={error} onClose={onClose}>
+    <div className="c3-settings-body">
+      {tasks.length > 1 && <ChannelSettingsTabs<RoomSettingsTask> id={id} label={t("room.settings.title")} tasks={tasks} selected={selected ?? "room"} onSelect={setTask} />}
+      <div className="c3-settings-panels">
+        {!can(room, "read") && !can(room, "manage") ? <p className="c3-settings-offline">{t("room.settings.notInRoom")}</p>
+        : !room.available && (diagnosis ? <div className="c3-settings-offline" role="status">
+          {t(diagnosis.message)} <RoomHostingNote channel={channel} room={room} /> <ChannelDiagnosisHelp diagnosis={diagnosis} />
+        </div> : <p className="c3-settings-offline">{can(room, "manage") ? t(serverHosted ? "room.settings.offlineHostedManager" : "room.settings.offlineManager")
+          : t(channel.messagesByRoom[room.id]?.length ? "room.offline.retained" : "room.offline.empty")} <RoomHostingNote channel={channel} room={room} /></p>)}
+        {inspectNative && !serverHosted && channel.self?.id === room.creatorId && channel.appConnected &&
+          <NativeRoomOpenNotice key={JSON.stringify(["app", site?.id, channel.self?.id, channel.sessionId, channel.appPort])}
+            channel={channel} roomId={room.id} operator="app" />}
+        {inspectNative && can(site, "manage_site") &&
+          <NativeRoomOpenNotice key={JSON.stringify(["domain", site?.id, channel.self?.id, channel.sessionId, serverHosted])}
+            channel={channel} roomId={room.id} operator="domain" serverHosted={serverHosted} />}
+        {(can(room, "manage") || removable) && <section id={`${id}-room`} {...panel("room")} hidden={selected !== "room"}>
+          {can(room, "manage") && <RoomForm {...form}>
+            {room.available && <p><RoomHostingNote channel={channel} room={room} /></p>}
+            <RoomIdentityAndAccess room={room} value={value} onChange={change} inviteOnly={inviteOnly} disabled={disabled}
+              imageBusy={imageBusy} onImageBusyChange={setImageBusy} />
+          </RoomForm>}
+          {can(room, "manage") && room.access === "private" && members.length > 0 && <details className="c3-room-members">
+            <summary>{t("room.settings.members")}</summary>
+            {members.map(userId => <RoomMemberAccess key={userId}
+              channel={channel} roomId={room.id} userId={userId} disabled={!available || working} />)}
+            {membersError && <p role="status">{t("room.settings.profilesFailed")}</p>}
+          </details>}
+          {removable && <section className="c3-room-removal">
+            {selected === "room" && <ChannelInlineConfirm key={deleteQuestion} size="dense"
+              label={t(deleteData ? "room.action.delete" : "room.action.remove")}
+              question={t(deleteQuestion, { name: room.name })}
+              busy={removing} disabled={!connected || working || deleting}
+              onConfirm={() => { void onDelete(deleteData); }} />}
+            <ChannelSettingsError error={deleteError ?? null} />
+          </section>}
+        </section>}
+        {can(room, "read") && can(room, "manage") && <section ref={networkPanel} id={`${id}-relay`} {...panel("relay")} hidden={selected !== "relay"}>
+          <RoomForm {...form}>
+            <RoomForwardingDefault value={value.relayCapacity} disabled={disabled} onChange={relayCapacity => change({ relayCapacity })} />
+            <AudioBitrateControl purpose="voice" value={value.voiceBitrate ?? room.voiceBitrate}
+              disabled={disabled} onChange={voiceBitrate => change({ voiceBitrate })} />
+            <ServiceTransit room={room} enabled={draft.allowServiceRelay} disabled={disabled} onChange={allowServiceRelay => change({ allowServiceRelay })} />
+          </RoomForm>
+        </section>}
+        {(can(room, "read") || can(room, "manage")) && <section id={`${id}-data`} {...panel("data")} hidden={selected !== "data"}>
+          <h3>{t("room.settings.recordsTitle")}</h3>
+          {selected === "data" && browserHostsRoom && <BrowserRoomPersistence />}
+          {can(room, "read") && <RoomChatExport messages={channel.messagesByRoom[room.id] ?? []} users={[...(channel.state?.users ?? []), ...channel.profiles.values()]} />}
+          {can(room, "read") && <section className="c3-backup-controls">
+            <p>{t("room.settings.localCacheScope")}</p>
+            {selected === "data" && <ChannelInlineConfirm label={t("room.settings.clearLocalCache")} danger={false}
+              question={t("room.settings.confirmClearLocalCache", { name: room.name })}
+              busy={clearingCache} disabled={working || purging}
+              onConfirm={() => { void cacheAction.run(() => channel.clearLocalRoomCache(room.id)); }} />}
+            <ChannelSettingsError error={cacheAction.error} />
+          </section>}
+          {canPurge && <div>
+            {selected === "data" && <ChannelInlineConfirm label={t("room.chat.purgeHistory")}
+              question={t("room.chat.confirmPurgeHistory", { name: room.name })}
+              busy={purging} disabled={!available || working}
+              onConfirm={() => { void historyAction.run(() => channel.purgeRoomHistory(room.id)); }} />}
+            <ChannelSettingsError error={historyAction.error} />
+          </div>}
+          {can(room, "manage") && backupAvailable && <section className="c3-backup-controls">
+            <label className="c3-check"><input type="checkbox" checked={includeFiles} disabled={!available || working}
+              onChange={event => setIncludeFiles(event.target.checked)} />{t("room.backup.includeFiles")}</label>
+            <p>{t("room.backup.fileScope")}</p>
+            {fileLimits && <p>{t("room.backup.fileLimits", { count: String(fileLimits.maxRetainedFiles), size: fileSize(fileLimits.maxRetainedBytes) })}</p>}
+          </section>}
+          {can(room, "manage") && backupAvailable && <RoomCopyExport channel={channel} roomId={room.id} includeFiles={includeFiles}
+            disabled={!available || busy || removing} busy={backupBusy} />}
+          {can(room, "manage") && backupAvailable && <h3>{t("room.backup.title")}</h3>}
+          {can(room, "manage") && backupAvailable && inviteOnly && <p>{t("room.backup.inviteOnlyNote")}</p>}
+          {can(room, "manage") && <BackupControls onClose={onClose} available={backupAvailable} disabled={!available || busy || removing || !backupAvailable}
+            busy={backupBusy} onExport={signal => channel.exportRoomBackup(room.id, includeFiles, signal)}
+            onRestore={file => channel.restoreRoomBackup(file, room.id)} onRestoreCommitted={() => setDraft({})} />}
+        </section>}
+      </div>
+    </div>
+  </ChannelSettingsDialog>;
+}

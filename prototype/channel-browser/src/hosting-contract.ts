@@ -1,0 +1,41 @@
+// Platform-neutral room hosting and backup transactions over the shared wire.
+import type { ChannelMessage, ChatOptions, ConversationNotice, ConversationReply, MessageReactions, RoomSummary, ConversationPacket } from "../../../src/client/channel/protocol";
+
+export type DeletedHistoryRow = { seq: number; retryKey: string };
+export type RetainedMessage = Omit<ChannelMessage, "reply"> & { reply?: Pick<NonNullable<ChatOptions["reply"]>, "seq" | "notify">; reactions: MessageReactions };
+export type BackupHistoryRow = DeletedHistoryRow | RetainedMessage & { nonce: string };
+
+// Zero is the staging marker. All history consumers in JavaScript need exact sequence keys.
+export function validBackupSequence(seq: number): boolean {
+  return Number.isSafeInteger(seq) && seq > 0;
+}
+
+export interface BrowserRoomSnapshot {
+  readonly policy: string;
+  readonly rows: AsyncIterable<BackupHistoryRow>;
+  close(): Promise<void>;
+}
+export interface BrowserRoomStage extends BrowserRoomSnapshot {
+  append(row: BackupHistoryRow): Promise<void>;
+  replace(signal?: AbortSignal): Promise<void>;
+  createRoom(policy: string, signal?: AbortSignal): Promise<void>;
+}
+
+export interface PeerDelivery {
+  replies: [ConversationReply, ...ConversationNotice[]];
+  broadcast: ConversationNotice | null;
+}
+
+export interface HostDispatchOptions { current?: () => boolean; signal?: AbortSignal }
+
+export interface HostedRoom {
+  readonly roomId: string;
+  summary(): RoomSummary | Promise<RoomSummary>;
+  bind(bindingId: string): Promise<void>;
+  dispatch(input: unknown, options?: HostDispatchOptions): Promise<unknown>;
+  dispatchPeer(packet: ConversationPacket, now: number, signal?: AbortSignal, publish?: (output: unknown) => void): Promise<PeerDelivery>;
+  clearMedia(bindingId: string): Promise<{ historyLineage: string; throughSeq: number; replies: ConversationNotice[] }>;
+  broadcastRecipients(requester: string): Promise<string[]>;
+  snapshot(signal?: AbortSignal): Promise<BrowserRoomSnapshot>;
+  close(): Promise<void>;
+}

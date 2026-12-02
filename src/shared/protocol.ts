@@ -1,0 +1,66 @@
+import { z } from "zod";
+import { REACTION_IDS } from "./room-interactions.js";
+import { MIN_AUDIO_BITRATE } from "./core-limits.js";
+
+export const VIEWER_QUALITY_EVIDENCE_INTERVAL_MS = 2_000;
+export const PERSISTENT_NATIVE_EDGE_DEGRADED_WINDOWS = 3;
+
+const opaqueIdSchema = z
+  .string()
+  .min(8)
+  .max(128)
+  .regex(/^[A-Za-z0-9_-]+$/);
+
+const chatPayloadSchema = z.object({ kind: z.literal("chat"), text: z.string() }).strict();
+const reactionPayloadSchema = z.object({ kind: z.literal("reaction"),
+  reaction: z.enum(REACTION_IDS),
+  targetPeerId: opaqueIdSchema.optional() }).strict();
+export const interactionPayloadSchema = z.discriminatedUnion("kind", [
+  chatPayloadSchema, reactionPayloadSchema,
+]);
+export type InteractionPayload = z.infer<typeof interactionPayloadSchema>;
+
+// Describes a requested ceiling, not encoder availability or an allocation.
+// WebRTC uses unsigned-long dimensions/bitrates and a double frame rate.
+// Alignment, usable ranges and allocation budgets belong to the media adapter.
+export const positiveUint32Schema = z.number().int().positive().max(0xffff_ffff);
+export const qualityResolutionSchema = z.object({
+  width: positiveUint32Schema,
+  height: positiveUint32Schema,
+});
+export type QualityResolution = z.infer<typeof qualityResolutionSchema>;
+
+export const degradationPreferenceSchema = z.enum([
+  "maintain-resolution",
+  "balanced",
+  "maintain-framerate",
+]);
+export type DegradationPreference = z.infer<
+  typeof degradationPreferenceSchema
+>;
+
+export const MAX_AUDIO_BITRATE = 510_000;
+export const maxAudioBitrateSchema = z.number().int().min(MIN_AUDIO_BITRATE).max(MAX_AUDIO_BITRATE);
+
+export const videoCeilingSchema = z.object({
+  resolution: qualityResolutionSchema,
+  maxFramerate: z.number().positive(),
+  maxBitrate: positiveUint32Schema,
+});
+export type VideoCeiling = z.infer<typeof videoCeilingSchema>;
+export const videoSettingsSchema = z.object({ ceiling: videoCeilingSchema, degradationPreference: degradationPreferenceSchema });
+export type VideoSettings = z.infer<typeof videoSettingsSchema>;
+// Stored quality preferences use a closed shape.
+export const qualitySettingsSchema = videoCeilingSchema.extend({
+  resolution: qualityResolutionSchema.strict(),
+  degradationPreference: degradationPreferenceSchema,
+  maxAudioBitrate: maxAudioBitrateSchema.optional(),
+}).strict();
+export type QualitySettings = z.infer<typeof qualitySettingsSchema>;
+export const DEFAULT_QUALITY_SETTINGS = {
+  resolution: { width: 1920, height: 1080 },
+  maxFramerate: 30,
+  maxBitrate: 5_000_000,
+  degradationPreference: "balanced",
+  maxAudioBitrate: 128000,
+} as const satisfies QualitySettings;

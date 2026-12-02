@@ -1,0 +1,802 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BrowserEncodingPool } from "../src/client/media/browser-encoding-pool";
+import { BrowserEncodingProducer } from "../src/client/media/browser-encoding-producer";
+import type { BrowserEncodingOutput } from "../src/client/media/browser-encoding-output";
+import { negotiatedCodec, videoOutbound } from "../src/client/media/browser-encoding-stats";
+import { QUALITY_PROFILES } from "../src/client/media/quality";
+
+const codec = { mimeType: "video/VP8", clockRate: 90_000 };
+const profile = QUALITY_PROFILES["1080p30"];
+const source = { kind: "video", readyState: "live", enabled: true, id: "source" } as MediaStreamTrack;
+const producers = new Map<BrowserEncodingProducer, {
+  budget: number; bitrate: number; bytes: number; frames: number; fps: number; width: number; height: number; reason: string;
+}>();
+let pool: BrowserEncodingPool;
+
+function stats(row: Record<string, unknown>, negotiated: RTCRtpCodec = codec): RTCStatsReport {
+  return new Map([
+    ["video", { id: "video", timestamp: Date.now(), type: "outbound-rtp", kind: "video", codecId: "codec", ...row }],
+    ["codec", { id: "codec", timestamp: Date.now(), type: "codec", ...negotiated }],
+  ]) as unknown as RTCStatsReport;
+}
+
+function member(budget = 2_000_000, configureCarrier = async () => true, sharedConnection?: RTCPeerConnection) {
+  const demand = { budget, active: true, codec: { ...codec } as RTCRtpCodec };
+  let producerId: string | null = null;
+  const select = vi.fn((id: string, _requestKey: () => Promise<void>, selected: () => void,
+    accept: (metadata: RTCEncodedVideoFrameMetadata) => boolean) => {
+    const [, output] = [...producers].find(([producer]) => producer.id === id)!;
+    if (!accept({ width: output.width, height: output.height })) return;
+    producerId = id;
+    selected();
+  });
+  const cancelSelection = vi.fn(() => true);
+  const encoded = {
+    select, cancelSelection, push: vi.fn(), passthrough: vi.fn(() => { producerId = null; }), setPaused: vi.fn(),
+    snapshot: () => ({ frames: producerId ? 30 : 0, width: 1920, height: 1080, timestamp: Date.now(), lastProducerId: producerId }),
+  } as unknown as BrowserEncodingOutput;
+  const getStats = vi.fn(async () => stats({ active: demand.active, targetBitrate: demand.budget }, demand.codec));
+  const sender = { getStats } as unknown as RTCRtpSender;
+  const connection = sharedConnection ?? { connectionState: "connected", getStats } as unknown as RTCPeerConnection;
+  const fatal = vi.fn();
+  const handle = pool.create(source, sender, connection, profile,
+    encoded, configureCarrier, async () => undefined, fatal)!;
+  return { demand, select, cancelSelection, fatal, handle, encoded, sender, connection, producerId: () => producerId };
+}
+
+async function sample(count = 1) {
+  await vi.advanceTimersByTimeAsync(500 * count);
+}
+
+function holdNextProducerStart(): () => void {
+  let ready!: () => void;
+  const start = vi.mocked(BrowserEncodingProducer.prototype.start).getMockImplementation()!;
+  vi.mocked(BrowserEncodingProducer.prototype.start).mockImplementationOnce(async function (this: BrowserEncodingProducer, budget) {
+    await start.call(this, budget);
+    await new Promise<void>((resolve) => { ready = resolve; });
+  });
+  return () => ready();
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal("RTCRtpSender", { getCapabilities: () => ({ codecs: [codec] }) });
+  producers.clear();
+  vi.spyOn(BrowserEncodingProducer.prototype, "start").mockImplementation(async function (this: BrowserEncodingProducer, budget) {
+    producers.set(this, { budget: budget!, bitrate: budget! / 2, bytes: 0, frames: 0, fps: 30,
+      width: 1920, height: 1080, reason: "none" });
+  });
+  vi.spyOn(BrowserEncodingProducer.prototype, "report").mockImplementation(async function (this: BrowserEncodingProducer) {
+    const output = producers.get(this)!;
+    output.bytes += output.bitrate / 16;
+    output.frames += output.fps / 2;
+    return stats({ bytesSent: output.bytes, framesEncoded: output.frames, frameWidth: output.width, frameHeight: output.height,
+      qualityLimitationReason: output.reason });
+  });
+  vi.spyOn(BrowserEncodingProducer.prototype, "update").mockImplementation(async function (this: BrowserEncodingProducer, _profile, budget) {
+    producers.get(this)!.budget = budget!;
+  });
+  vi.spyOn(BrowserEncodingProducer.prototype, "setPaused").mockImplementation(() => undefined);
+  vi.spyOn(BrowserEncodingProducer.prototype, "dispose").mockImplementation(() => undefined);
+  pool = new BrowserEncodingPool();
+});
+
+afterEach(() => {
+  pool.dispose();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("Browser encoding pool ownership", () => {
+  it("reads a paused sender's codec without borrowing inactive history or allocation", () => {
+    const report = stats({ active: false, targetBitrate: 2_000_000 });
+    expect(negotiatedCodec(report)).toEqual(codec);
+    expect(videoOutbound(report)).toBeUndefined();
+    const rows = report as unknown as Map<string, object>;
+    rows.set("retired", { id: "retired", type: "outbound-rtp", kind: "video", active: false, codecId: "old-codec" });
+    rows.set("old-codec", { id: "old-codec", type: "codec", mimeType: "video/H264", clockRate: 90_000 });
+    expect(negotiatedCodec(report)).toBeUndefined();
+    Object.assign(rows.get("video")!, { active: true });
+    expect(negotiatedCodec(report)).toEqual(codec);
+    expect(videoOutbound(report)?.targetBitrate).toBe(2_000_000);
+  });
+
+  it.each(["accepted", "rejected"])("acknowledges shared picture settings only after the producer %s them", async outcome => {
+    const first = member(), second = member();
+    await sample(4);
+    expect(producers.size).toBe(1);
+    expect(first.producerId()).toBe(second.producerId());
+    const producer = [...producers.keys()][0];
+    let resolve!: () => void, reject!: (error: Error) => void;
+    vi.mocked(producer.update).mockImplementationOnce(() => new Promise<void>((yes, no) => { resolve = yes; reject = no; }));
+    const next = { ...profile, maxFramerate: 60 }, results = ["pending", "pending"];
+    const updates = [first, second].map((member, index) => member.handle.updateProfile(next).then(
+      () => { results[index] = "accepted"; }, error => { results[index] = error.message; }));
+    await sample();
+    expect(producer.update).toHaveBeenLastCalledWith(next, 2_000_000);
+    expect(results).toEqual(["pending", "pending"]);
+    if (outcome === "accepted") resolve();
+    else reject(new Error("producer rejected settings"));
+    await Promise.all(updates);
+    expect(results).toEqual(outcome === "accepted" ? ["accepted", "accepted"] : ["capture_quality_unsupported", "capture_quality_unsupported"]);
+    expect(first.producerId()).toBe(second.producerId());
+  });
+
+  it("settles a departing member while its shared producer update continues for its sibling", async () => {
+    const first = member(), second = member();
+    await sample(4);
+    const producer = [...producers.keys()][0];
+    let resolve!: () => void;
+    vi.mocked(producer.update).mockImplementationOnce(() => new Promise<void>(yes => { resolve = yes; }));
+    const next = { ...profile, maxFramerate: 60 };
+    const retired = first.handle.updateProfile(next);
+    const rejected = expect(retired).rejects.toMatchObject({ name: "AbortError" });
+    const retained = second.handle.updateProfile(next);
+    await sample();
+    first.handle.dispose();
+    await rejected;
+    resolve();
+    await retained;
+    expect(second.producerId()).toBe(producer.id);
+    expect(producer.dispose).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unchanged sibling while a different profile waits for producer and carrier acceptance", async () => {
+    let attached!: (accepted: boolean) => void;
+    const configure = vi.fn(async () => true);
+    const first = member(2_000_000, configure), second = member();
+    await sample(4);
+    const retained = first.producerId();
+    const ready = holdNextProducerStart();
+    configure.mockImplementationOnce(() => new Promise(resolve => { attached = resolve; }));
+    let outcome = "pending";
+    const updated = first.handle.updateProfile({ ...profile, maxFramerate: 60 }).then(() => { outcome = "accepted"; });
+    await sample();
+    expect(outcome).toBe("pending");
+    expect(second.producerId()).toBe(retained);
+    ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcome).toBe("pending");
+    attached(true);
+    await updated;
+    expect(first.producerId()).not.toBe(retained);
+    expect(second.producerId()).toBe(retained);
+    expect(producers.size).toBe(2);
+  });
+
+  it.each(["connecting", "paused", "unknown allocation"])("accepts source intent before first output while %s", async state => {
+    const first = member();
+    if (state === "connecting") Object.assign(first.connection, { connectionState: "connecting" });
+    if (state === "paused") first.handle.setPaused(true);
+    if (state === "unknown allocation") vi.mocked(first.sender.getStats).mockResolvedValue(stats({}));
+    await sample();
+    expect(first.producerId()).toBeNull();
+    await first.handle.updateProfile({ ...profile, maxFramerate: 60 });
+    expect(first.producerId()).toBeNull();
+  });
+
+  it("keeps a rejected edit's rollback pending until ordinary fallback is accepted", async () => {
+    let restored!: (accepted: boolean) => void;
+    const configure = vi.fn(async () => true);
+    const first = member(2_000_000, configure);
+    await sample(4);
+    const producer = [...producers.keys()][0];
+    configure.mockImplementationOnce(() => new Promise(resolve => { restored = resolve; }));
+    vi.mocked(producer.update).mockRejectedValue(new Error("rejected profile"));
+    const editing = first.handle.updateProfile({ ...profile, maxFramerate: 60 });
+    const rejected = expect(editing).rejects.toThrow("capture_quality_unsupported");
+    await sample();
+    await rejected;
+    let accepted = false;
+    const rollback = first.handle.updateProfile(profile).then(() => { accepted = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(accepted).toBe(false);
+    await sample(2);
+    expect(producer.update).toHaveBeenCalledOnce();
+    restored(true);
+    await rollback;
+    expect(first.encoded.passthrough).toHaveBeenCalledOnce();
+  });
+
+  it("keeps sampling healthy members after retiring a pending sender stats wait", async () => {
+    const retired = member(), healthy = member();
+    vi.mocked(retired.sender.getStats).mockReturnValueOnce(new Promise(() => {}));
+    await sample();
+    retired.handle.dispose();
+    await sample(4);
+    expect(healthy.producerId()).not.toBeNull();
+    expect(healthy.sender.getStats).toHaveBeenCalledTimes(5);
+    expect(healthy.fatal).not.toHaveBeenCalled();
+  });
+
+  it("keeps two publications on one connection scoped to each sender's native budget", async () => {
+    const mixed = new Map<string, object>();
+    stats({ targetBitrate: profile.maxBitrate + 1_000_000 }).forEach(row => mixed.set(row.id, row));
+    mixed.set("second-video", { ...mixed.get("video"), id: "second-video", targetBitrate: 350_000 });
+    mixed.set("pair", { id: "pair", type: "candidate-pair", availableOutgoingBitrate: 90_000_000 });
+    const connection = { connectionState: "connected", getStats: vi.fn(async () => mixed) } as unknown as RTCPeerConnection;
+    const first = member(profile.maxBitrate + 1_000_000, undefined, connection);
+    const second = member(350_000, undefined, connection);
+    await sample(4);
+
+    expect(producers.size).toBe(2);
+    const firstProducer = [...producers.keys()].find(producer => producer.id === first.producerId())!;
+    const secondProducer = [...producers.keys()].find(producer => producer.id === second.producerId())!;
+    expect(producers.get(firstProducer)!.budget).toBe(profile.maxBitrate);
+    expect(producers.get(secondProducer)!.budget).toBe(350_000);
+    expect(first.sender.getStats).toHaveBeenCalled();
+    expect(second.sender.getStats).toHaveBeenCalled();
+    expect(connection.getStats).not.toHaveBeenCalled();
+
+    first.demand.budget = 1_200_000;
+    await sample(2);
+    expect(producers.get(firstProducer)!.budget).toBe(1_200_000);
+    expect(producers.get(secondProducer)!.budget).toBe(350_000);
+  });
+
+  it.each(["false", "rejected"])("isolates a connection's %s carrier attachment from its shared source", async (outcome) => {
+    const healthy = member();
+    let finish!: (applied: boolean) => void, reject!: (error: Error) => void;
+    const configure = vi.fn().mockImplementationOnce(() => new Promise<boolean>((yes, no) => { finish = yes; reject = no; }))
+      .mockResolvedValue(true);
+    const failed = member(2_000_000, configure);
+    await sample(4);
+    const producer = [...producers.keys()][0]!;
+    expect(failed.producerId()).toBe(producer.id);
+
+    if (outcome === "false") finish(false);
+    else reject(new Error("connection sender retired"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failed.encoded.passthrough).toHaveBeenCalledOnce();
+    expect(configure).toHaveBeenCalledTimes(2);
+    expect(failed.fatal).not.toHaveBeenCalled();
+    expect(healthy.encoded.passthrough).not.toHaveBeenCalled();
+    expect(healthy.producerId()).toBe(producer.id);
+    expect(producer.dispose).not.toHaveBeenCalled();
+    const later = member();
+    expect(later.handle).not.toBeNull();
+    await sample(3);
+    expect(later.producerId()).toBe(producer.id);
+  });
+
+  it.each(["joining", "active", "changed"])("isolates codec fallback for a %s member from healthy siblings", async (state) => {
+    const healthy = member();
+    let limited = state === "joining" ? null : member();
+    await sample(4);
+    const producer = [...producers.keys()][0]!;
+    limited ??= member();
+    if (state === "changed") {
+      limited.demand.codec = { mimeType: "video/H264", clockRate: 90_000,
+        sdpFmtpLine: "packetization-mode=1;profile-level-id=42e01f" };
+      vi.stubGlobal("RTCRtpSender", { getCapabilities: () => ({ codecs: [codec, limited!.demand.codec] }) });
+    } else limited.demand.codec = { ...codec, sdpFmtpLine: "max-fr=15;max-fs=1200" };
+    await sample(3);
+
+    expect(limited.encoded.passthrough).toHaveBeenCalledTimes(1);
+    expect(limited.fatal).not.toHaveBeenCalled();
+    expect(healthy.producerId()).toBe(producer.id);
+    expect(healthy.encoded.passthrough).not.toHaveBeenCalled();
+    expect(producer.dispose).not.toHaveBeenCalled();
+    const later = member();
+    expect(later.handle).not.toBeNull();
+    await sample(3);
+    expect(later.producerId()).toBe(producer.id);
+  });
+
+  it("pauses a shared producer only when all of its members pause", async () => {
+    const first = member(), second = member();
+    await sample(4);
+    expect(producers.size).toBe(1);
+    const producer = [...producers.keys()][0]!;
+
+    first.handle.setPaused(true);
+    expect(producer.setPaused).toHaveBeenLastCalledWith(false);
+    second.handle.setPaused(true);
+    expect(producer.setPaused).toHaveBeenLastCalledWith(true);
+    first.handle.setPaused(false);
+    expect(producer.setPaused).toHaveBeenLastCalledWith(false);
+    expect(first.producerId()).toBe(second.producerId());
+    expect(producer.dispose).not.toHaveBeenCalled();
+  });
+
+  it("pauses a shared producer immediately when its last active member leaves", async () => {
+    const first = member(), second = member();
+    await sample(4);
+    const producer = [...producers.keys()][0]!;
+    expect(first.producerId()).toBe(producer.id);
+    expect(second.producerId()).toBe(producer.id);
+
+    first.handle.setPaused(true);
+    expect(producer.setPaused).toHaveBeenLastCalledWith(false);
+    second.handle.dispose();
+    expect(producer.setPaused).toHaveBeenLastCalledWith(true);
+    expect(producer.dispose).not.toHaveBeenCalled();
+
+    first.handle.setPaused(false);
+    expect(producer.setPaused).toHaveBeenLastCalledWith(false);
+    expect(first.producerId()).toBe(producer.id);
+  });
+
+  it("selects a prepared producer without waiting for another budget sample", async () => {
+    const ready = holdNextProducerStart();
+    const first = member();
+    await sample();
+    expect(first.select).not.toHaveBeenCalled();
+    ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.producerId()).toBe([...producers.keys()][0]!.id);
+  });
+
+  it("retains negotiated sharing while inactive senders pause, resume and leave", async () => {
+    const first = member(), second = member();
+    await sample(4);
+    const producer = [...producers.keys()][0]!;
+    first.handle.setPaused(true);
+    first.demand.active = false;
+    await sample(2);
+    expect(first.producerId()).toBe(producer.id);
+    expect(second.producerId()).toBe(producer.id);
+    expect(first.encoded.passthrough).not.toHaveBeenCalled();
+    expect(producer.setPaused).toHaveBeenLastCalledWith(false);
+
+    second.handle.setPaused(true);
+    second.demand.active = false;
+    await sample(2);
+    expect(producer.setPaused).toHaveBeenLastCalledWith(true);
+    expect(producer.dispose).not.toHaveBeenCalled();
+    first.handle.setPaused(false);
+    first.demand.active = true;
+    await sample(2);
+    second.handle.dispose();
+    await sample(2);
+    expect(first.producerId()).toBe(producer.id);
+    expect(first.encoded.passthrough).not.toHaveBeenCalled();
+    expect(producer.setPaused).toHaveBeenLastCalledWith(false);
+    expect(producers.size).toBe(1);
+    expect(producer.dispose).not.toHaveBeenCalled();
+    first.handle.dispose();
+    expect(producer.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a shared encoder through a bitrate spike with unchanged native demand", async () => {
+    const first = member(), second = member();
+    await sample(4);
+    expect(producers.size).toBe(1);
+    const [producer, output] = [...producers][0];
+    expect(first.producerId()).toBe(producer.id);
+    expect(second.producerId()).toBe(producer.id);
+
+    output.bitrate = output.budget + 16;
+    await sample();
+    output.bitrate = output.budget / 2;
+    await sample(2);
+
+    expect(producers.size).toBe(1);
+    expect(first.select).toHaveBeenCalledTimes(1);
+    expect(second.select).toHaveBeenCalledTimes(1);
+    expect(producer.dispose).not.toHaveBeenCalled();
+  });
+
+  it("updates shared demand in place through a lower rate and recovery", async () => {
+    const first = member(), second = member();
+    await sample(4);
+    const [producer, output] = [...producers][0];
+    first.demand.budget = second.demand.budget = 500_000;
+    await sample(2);
+
+    expect(producers.size).toBe(1);
+    expect(output.budget).toBe(500_000);
+    expect(producer.update).toHaveBeenCalledWith(profile, 500_000);
+    first.demand.budget = second.demand.budget = 2_000_000;
+    await sample(2);
+    expect(output.budget).toBe(2_000_000);
+    expect(producers.size).toBe(1);
+    expect(producer.dispose).not.toHaveBeenCalled();
+    expect(first.select).toHaveBeenCalledTimes(1);
+    expect(second.select).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives a weaker child its own rate owner and reunites it after recovery", async () => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const [original, output] = [...producers][0];
+    weak.demand.budget = 500_000;
+    await sample(3);
+
+    expect(producers.size).toBe(2);
+    expect(strong.producerId()).toBe(original.id);
+    expect(weak.producerId()).not.toBe(original.id);
+    expect(output.budget).toBe(2_000_000);
+    expect(strong.select).toHaveBeenCalledTimes(1);
+
+    weak.demand.budget = 2_000_000;
+    await sample(3);
+    expect(weak.producerId()).toBe(original.id);
+    expect(producers.size).toBe(2);
+    expect(strong.fatal).not.toHaveBeenCalled();
+    expect(weak.fatal).not.toHaveBeenCalled();
+  });
+
+  it("does not move a healthy child to a lower-budget output with briefly higher FPS", async () => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const [original, originalOutput] = [...producers][0];
+    weak.demand.budget = 500_000;
+    await sample(3);
+    const [candidate, candidateOutput] = [...producers][1];
+
+    originalOutput.fps = 27;
+    candidateOutput.fps = 29;
+    await sample(4);
+
+    expect(strong.producerId()).toBe(original.id);
+    expect(weak.producerId()).toBe(candidate.id);
+    expect(strong.select).toHaveBeenCalledTimes(1);
+    expect(originalOutput.budget).toBe(2_000_000);
+    expect(candidateOutput.budget).toBe(500_000);
+  });
+
+  it("keeps unequal rate owners through scene changes until native demand recovers", async () => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const [original, originalOutput] = [...producers][0];
+    weak.demand.budget = 500_000;
+    await sample(3);
+    const [lower] = [...producers][1];
+
+    // A quiet scene fits both paths, but the shared encoder is still free to
+    // consume the stronger child's allocation when motion returns.
+    for (const bitrate of [250_000, 1_000_000, 250_000, 1_000_000]) {
+      originalOutput.bitrate = bitrate;
+      await sample(3);
+      expect(weak.producerId()).toBe(lower.id);
+      expect(strong.producerId()).toBe(original.id);
+    }
+    expect(producers.size).toBe(2);
+    expect(weak.select).toHaveBeenCalledTimes(2);
+
+    weak.demand.budget = 2_000_000;
+    await sample(3);
+    expect(weak.producerId()).toBe(original.id);
+  });
+
+  it("does not admit a new weak child to a quiet higher-rate producer", async () => {
+    const strong = member();
+    await sample(4);
+    const [original, output] = [...producers][0];
+    output.bitrate = 250_000;
+    await sample(2);
+
+    const weak = member(500_000);
+    await sample(4);
+    expect(strong.producerId()).toBe(original.id);
+    expect(weak.producerId()).not.toBe(original.id);
+    expect(producers.size).toBe(2);
+    expect([...producers.values()][1].budget).toBe(500_000);
+  });
+
+  it("keeps an existing weaker child's encoder when a stronger child joins", async () => {
+    const weak = member(1_000_000);
+    await sample(4);
+    const [original, output] = [...producers][0];
+    const strong = member(2_000_000);
+    await sample(4);
+    output.bitrate = 1_500_000;
+    await sample(2);
+
+    expect(weak.producerId()).toBe(original.id);
+    expect(strong.producerId()).not.toBe(original.id);
+    expect(output.budget).toBe(1_000_000);
+    expect(producers.size).toBe(2);
+  });
+
+  it.each(["rising newcomer", "falling incumbent"])("uses current demand for optional reuse with a %s", async (change) => {
+    const first = member(1_000_000), second = member(2_000_000);
+    await sample(4);
+    const [[original, originalOutput], [candidate, candidateOutput]] = [...producers];
+    originalOutput.fps = 27;
+    if (change === "falling incumbent") {
+      candidateOutput.reason = "bandwidth";
+      first.demand.budget = 2_000_000;
+      await sample(2);
+      second.demand.budget = 1_000_000;
+    } else first.demand.budget = 3_000_000;
+    candidateOutput.fps = 30;
+    candidateOutput.reason = "none";
+    candidateOutput.bitrate = second.demand.budget + 100_000;
+    await sample(4);
+
+    expect(first.producerId()).toBe(original.id);
+    expect(second.producerId()).toBe(candidate.id);
+    expect(originalOutput.budget).toBe(first.demand.budget);
+    expect(candidateOutput.budget).toBe(second.demand.budget);
+    expect(producers.size).toBe(2);
+  });
+
+  it("shares a group's current demand while its previous budget is being reduced", async () => {
+    const first = member(2_000_000);
+    await sample(4);
+    const [original, output] = [...producers][0];
+    first.demand.budget = 1_000_000;
+    const second = member(1_000_000);
+    await sample(4);
+
+    expect(first.producerId()).toBe(original.id);
+    expect(second.producerId()).toBe(original.id);
+    expect(output.budget).toBe(1_000_000);
+    expect(producers.size).toBe(1);
+  });
+
+  it.each(["preparation", "recovery frame"])("keeps a necessary downgrade through quiet output during %s", async (stage) => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const [original, originalOutput] = [...producers][0];
+    let resume!: () => void;
+    if (stage === "preparation") resume = holdNextProducerStart();
+    else {
+      const select = weak.select.getMockImplementation()!;
+      weak.select.mockImplementationOnce((...args) => { resume = () => select(...args); });
+    }
+    weak.demand.budget = 500_000;
+    await sample();
+    const [candidate, candidateOutput] = [...producers][1];
+    candidateOutput.width = 640; candidateOutput.height = 360;
+    originalOutput.bitrate = 250_000;
+    await sample(2);
+    resume();
+    await sample(2);
+
+    expect(vi.mocked(BrowserEncodingProducer.prototype.dispose).mock.contexts).not.toContain(candidate);
+    expect(weak.producerId()).toBe(candidate.id);
+    expect(strong.producerId()).toBe(original.id);
+    originalOutput.bitrate = 1_000_000;
+    await sample(3);
+    expect(producers.size).toBe(2);
+    expect(weak.producerId()).toBe(candidate.id);
+    expect(weak.fatal).not.toHaveBeenCalled();
+  });
+
+  it.each(["demand recovers", "stronger sibling leaves"])("retires an unnecessary downgrade when %s", async (change) => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const [original] = [...producers][0];
+    const ready = holdNextProducerStart();
+    weak.demand.budget = 500_000;
+    await sample();
+    const [candidate] = [...producers][1];
+    if (change === "demand recovers") weak.demand.budget = 2_000_000;
+    else strong.handle.dispose();
+    await sample(2);
+    ready();
+    await sample(2);
+
+    expect(vi.mocked(BrowserEncodingProducer.prototype.dispose).mock.contexts).toEqual([candidate]);
+    expect(weak.producerId()).toBe(original.id);
+    expect(producers.size).toBe(2);
+    expect(producers.get(original)!.budget).toBe(weak.demand.budget);
+  });
+
+  it("replans a waiting child when another member raises a quiet producer's budget", async () => {
+    const ready = holdNextProducerStart();
+    const strong = member(), weak = member();
+    await sample();
+    weak.handle.setPaused(true);
+    const [original, output] = [...producers][0];
+    output.bitrate = 250_000;
+    strong.demand.budget = 4_000_000;
+    ready();
+    await sample(3);
+    expect(output.budget).toBe(4_000_000);
+    expect(weak.select).not.toHaveBeenCalled();
+
+    weak.handle.setPaused(false);
+    await sample(4);
+    expect(weak.producerId()).not.toBe(original.id);
+    expect(weak.producerId()).toBe([...producers.keys()][1].id);
+    expect(weak.select).toHaveBeenCalledTimes(1);
+    expect(strong.producerId()).toBe(original.id);
+  });
+
+  it.each([
+    { currentFps: 30, candidateFps: 32, improves: false },
+    { currentFps: 20, candidateFps: 30, improves: true },
+  ])("compares $currentFps to $candidateFps fps within the Host ceiling", async ({ currentFps, candidateFps, improves }) => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const [original, originalOutput] = [...producers][0];
+    weak.demand.budget = 500_000;
+    await sample(3);
+    const [candidate, candidateOutput] = [...producers][1];
+    expect(strong.producerId()).toBe(original.id);
+    expect(weak.producerId()).toBe(candidate.id);
+
+    originalOutput.fps = currentFps;
+    candidateOutput.fps = candidateFps;
+    weak.demand.budget = 2_000_000;
+    await sample(4);
+
+    const selected = improves ? candidate : original;
+    expect(strong.producerId()).toBe(selected.id);
+    expect(weak.producerId()).toBe(selected.id);
+    expect(strong.select).toHaveBeenCalledTimes(improves ? 2 : 1);
+    expect(weak.select).toHaveBeenCalledTimes(improves ? 2 : 3);
+    expect(vi.mocked(BrowserEncodingProducer.prototype.dispose).mock.contexts)
+      .toEqual([improves ? original : candidate]);
+  });
+
+  it.each([
+    { change: "frame rate", output: { fps: 10 } },
+    { change: "dimensions", output: { width: 1280, height: 720 } },
+    { change: "bitrate", output: { bitrate: 3_000_000 } },
+    { change: "native limitation", output: { reason: "bandwidth" } },
+  ])("rechecks a pending improvement's $change before selection", async ({ output }) => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const [original, originalOutput] = [...producers][0];
+    weak.demand.budget = 500_000;
+    await sample(3);
+    const [candidate, candidateOutput] = [...producers][1];
+
+    originalOutput.fps = 20;
+    weak.demand.budget = 2_000_000;
+    await sample();
+    expect(candidateOutput.budget).toBe(2_000_000);
+    expect(strong.producerId()).toBe(original.id);
+    expect(weak.producerId()).toBe(candidate.id);
+
+    Object.assign(candidateOutput, output);
+    await sample();
+    expect(strong.producerId()).toBe(original.id);
+    expect(strong.select).toHaveBeenCalledTimes(1);
+    expect(weak.fatal).not.toHaveBeenCalled();
+  });
+
+  it.each(["key dimensions", "quiet current", "unknown current", "sampled limitation", "budget", "target demand", "profile"])(
+    "rejects an optional handoff when %s changes while waiting for its key", async (change) => {
+      const strong = member(), weak = member();
+      await sample(4);
+      const [original, originalOutput] = [...producers][0];
+      weak.demand.budget = 500_000;
+      await sample(3);
+      const [candidate, candidateOutput] = [...producers][1];
+      let accept!: (metadata: RTCEncodedVideoFrameMetadata) => boolean;
+      strong.select.mockImplementationOnce((_id, _key, _commit, validate) => { accept = validate; });
+      originalOutput.fps = 20;
+      weak.demand.budget = 2_000_000;
+      await sample(2);
+      expect(accept).toBeDefined();
+      expect(strong.producerId()).toBe(original.id);
+
+      if (change === "sampled limitation") { candidateOutput.reason = "bandwidth"; await sample(); }
+      if (change === "quiet current") { originalOutput.fps = 0; await sample(); }
+      if (change === "unknown current") {
+        vi.spyOn(original, "report").mockResolvedValueOnce(new Map() as unknown as RTCStatsReport);
+        await sample();
+      }
+      if (change === "budget") { strong.demand.budget = 500_000; await sample(); }
+      if (change === "target demand") { weak.demand.budget = 500_000; await sample(); }
+      if (change === "profile") void strong.handle.updateProfile({ ...profile, resolution: { width: 1280, height: 720 } }).catch(() => {});
+      const key = ["key dimensions", "quiet current", "unknown current"].includes(change)
+        ? { width: 960, height: 540 } : { width: 1920, height: 1080 };
+      expect(accept(key)).toBe(false);
+      // No pending reference may keep a rejected producer alive after its real
+      // user leaves, nor may the healthy current producer have been retired.
+      weak.handle.dispose();
+      expect(vi.mocked(BrowserEncodingProducer.prototype.dispose).mock.contexts).toEqual([candidate]);
+      expect(strong.producerId()).toBe(original.id);
+      expect(strong.fatal).not.toHaveBeenCalled();
+    });
+
+  it("accepts a necessary lower-resolution handoff at the recovery frame", async () => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const original = [...producers.keys()][0]!;
+    let accept!: (metadata: RTCEncodedVideoFrameMetadata) => boolean, commit!: () => void;
+    weak.select.mockImplementationOnce((_id, _key, selected, validate) => { accept = validate; commit = selected; });
+    weak.demand.budget = 500_000;
+    await sample(3);
+    expect(accept({ width: 320, height: 180 })).toBe(true);
+    commit();
+    expect(strong.producerId()).toBe(original.id);
+    expect(original.dispose).not.toHaveBeenCalled();
+    expect(weak.fatal).not.toHaveBeenCalled();
+  });
+
+  it("retains the owner of an accepted recovery frame until its write completes", async () => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const [, originalOutput] = [...producers][0];
+    weak.demand.budget = 500_000;
+    await sample(3);
+    const [candidate] = [...producers][1];
+    const select = strong.select.getMockImplementation()!;
+    let complete!: () => void;
+    strong.select.mockImplementationOnce((id, key, selected, accept) => select(id, key, () => {
+      complete = selected;
+      strong.cancelSelection.mockReturnValue(false);
+    }, accept));
+    originalOutput.fps = 20;
+    weak.demand.budget = 2_000_000;
+    await sample(2);
+    expect(complete).toBeDefined();
+    weak.demand.budget = 500_000;
+    await sample(2);
+    weak.handle.dispose();
+    expect(vi.mocked(BrowserEncodingProducer.prototype.dispose).mock.contexts).not.toContain(candidate);
+    complete();
+    await sample(2);
+    expect(strong.producerId()).toBe(candidate.id);
+    expect(strong.select).toHaveBeenCalledTimes(2);
+    expect(strong.fatal).not.toHaveBeenCalled();
+  });
+
+  it("starts protection at committed output, ignoring retired selection callbacks", async () => {
+    const begin = vi.spyOn(BrowserEncodingProducer.prototype, "beginOutput");
+    const first = member();
+    let selected: (() => void) | undefined;
+    first.select.mockImplementation((_id, _requestKey, commit) => { selected = commit; });
+    await sample(3);
+    expect(selected).toBeDefined();
+    expect(begin).not.toHaveBeenCalled();
+    selected!();
+    expect(begin).toHaveBeenCalledOnce();
+
+    const late = member();
+    let retired: (() => void) | undefined;
+    late.select.mockImplementation((_id, _requestKey, commit) => { retired = commit; });
+    await sample(2);
+    expect(retired).toBeDefined();
+    late.handle.dispose();
+    retired!();
+    expect(begin).toHaveBeenCalledOnce();
+  });
+
+  it("rechecks a ready handoff after applying a falling budget, without another stats tick", async () => {
+    const strong = member(), weak = member();
+    await sample(4);
+    const original = [...producers.keys()][0]!;
+    const ready = holdNextProducerStart();
+    weak.demand.budget = 500_000;
+    await sample();
+    const candidate = [...producers.keys()][1]!;
+    let complete!: () => void;
+    vi.mocked(candidate.update).mockImplementationOnce(async (_profile, budget) => {
+      await new Promise<void>((resolve) => { complete = resolve; });
+      producers.get(candidate)!.budget = budget;
+    });
+    weak.demand.budget = 100_000;
+    await sample();
+    ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(candidate.update).toHaveBeenCalledWith(profile, 100_000);
+    expect(weak.producerId()).toBe(original.id);
+    complete();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(weak.producerId()).toBe(candidate.id);
+    expect(strong.producerId()).toBe(original.id);
+    expect(producers.get(original)!.budget).toBe(2_000_000);
+  });
+
+  it.each(["failed", "retired"])("does not install a %s budget update's candidate", async (outcome) => {
+    member();
+    const weak = member();
+    await sample(4);
+    const ready = holdNextProducerStart();
+    weak.demand.budget = 500_000;
+    await sample();
+    const candidate = [...producers.keys()][1]!;
+    let resolve!: () => void, reject!: (error: Error) => void;
+    vi.mocked(candidate.update).mockImplementationOnce(() => new Promise<void>((yes, no) => { resolve = yes; reject = no; }));
+    weak.demand.budget = 100_000;
+    await sample();
+    ready();
+    await vi.advanceTimersByTimeAsync(0);
+    const selections = weak.select.mock.calls.length;
+    if (outcome === "retired") { weak.handle.dispose(); resolve(); }
+    else reject(new Error("encoder settings failed"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(weak.select).toHaveBeenCalledTimes(selections);
+    expect(weak.fatal).not.toHaveBeenCalled();
+  });
+});

@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "tsBuildInfoFile": "../node_modules/.cache/tsconfig.tools.tsbuildinfo",
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    // Tests import the plain-ESM tooling modules under scripts/.
+    "allowJs": true,
+    "jsx": "react-jsx",
+    "types": ["node", "vitest/globals", "vite/client"],
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true
+  },
+  "include": [
+    "../vite.config.ts",
+    "../vitest.config.ts",
+    "update-guide-diagrams.tsx",
+    "../src/client/ui/icons.tsx",
+    "browser-local-pool-probe.ts",
+    "network-lab.ts",
+    "../tests",
+    "../prototype/channel-browser/node/text-participant.ts",
+    "../prototype/channel-browser/examples/text-participant.ts",
+    "../prototype/channel-browser/examples/support-bot.ts"
+  ]
+}

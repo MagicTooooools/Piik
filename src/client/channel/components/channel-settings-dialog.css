@@ -1,0 +1,44 @@
+.c3-settings-dialog { width: min(760px, calc(100vw - 24px)); max-height: min(90dvh, calc(var(--dialog-available-height, calc(100dvh - var(--surface-inset-top, 0px))) - 24px)); inset-block: var(--surface-inset-top, 0px) 0; margin: auto; padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 22px; background: var(--paper); color: var(--ink); box-shadow: var(--panel-shadow); }
+.c3-settings-dialog[data-compact] { width: min(520px, calc(100vw - 24px)); }
+.c3-settings-dialog[open] { display: flex; flex-direction: column; }
+.c3-settings-dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex: none; padding: 22px 24px 18px; }
+.c3-settings-dialog-heading > div { min-width: 0; }
+.c3-settings-dialog-heading h2 { margin: 0; font-size: var(--type-title-size); line-height: var(--type-title-line); font-weight: var(--type-weight-strong); overflow-wrap: anywhere; text-wrap: balance; }
+.c3-settings-dialog-heading h2[tabindex="-1"]:focus { outline: none; }
+.c3-settings-dialog-heading p { margin: 0 0 4px; color: var(--muted); }
+.c3-settings-dialog-heading > .lr-comic-tip-wrap { flex: none; }
+.c3-settings-content, .c3-settings-body { display: flex; flex-direction: column; min-height: 0; }
+.c3-settings-navigation { flex: none; padding: 0 24px 16px; container-type: inline-size; }
+.c3-settings-nav { width: 100%; grid-auto-columns: minmax(0, 1fr); box-sizing: border-box; }
+.c3-settings-nav button { min-width: 0; text-align: center; }
+.c3-settings-nav .lr-cap { white-space: normal; overflow-wrap: anywhere; }
+@container (inline-size < 380px) {
+  .c3-settings-nav button { flex-direction: column; gap: 3px; padding: 5px 2px; }
+}
+.c3-settings-panels { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 24px 24px; scrollbar-width: thin; }
+.c3-settings-panels > [role="tabpanel"] { display: grid; gap: 16px; }
+.c3-settings-panels > [hidden] { display: none; }
+.c3-settings-panels h3 { margin: 0; font-size: var(--type-heading-size); line-height: var(--type-heading-line); font-weight: var(--type-weight-strong); }
+.c3-settings-dialog p { font-size: var(--type-label-size); line-height: var(--type-label-line); }
+.c3-confirm-dialog { display: grid; gap: 16px; }
+.c3-confirm-dialog .c3-form-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.c3-settings-panels p { margin: 0; color: var(--muted); }
+.c3-settings-panels > .c3-settings-offline { margin-bottom: 16px; }
+.c3-settings-error, p.c3-settings-error, .c3-settings-error > p { color: var(--danger-ink); }
+.c3-settings-error > p { margin: 0 0 10px; }
+.c3-settings-dialog > .c3-settings-error { flex: none; margin: 0; padding: 12px 24px 20px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .c3-settings-dialog-heading { padding: 18px 16px 14px; }
+  .c3-settings-navigation { padding-inline: 16px; }
+  .c3-settings-panels { padding: 0 16px 18px; }
+  .c3-settings-dialog > .c3-settings-error { padding-inline: 16px; }
+}
+
+/* Keep the tabs in the same scroll area as their panels on short viewports. */
+@media (max-height: 360px) {
+  .c3-settings-dialog .c3-settings-content {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .c3-settings-dialog .c3-settings-panels { flex: none; overflow: visible; }
+}

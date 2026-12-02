@@ -1,0 +1,762 @@
+import { createPortal } from "react-dom";
+import { PrivateWatchPreview } from "./PrivateWatchPreview";
+import { WatchEmbedPreview } from "./WatchEmbedPreview";
+import { canMoveWatchEmbed, watchEmbed } from "../watch-embed-source";
+import { directWatchFormat } from "../../../shared/watch-format";
+import { WatchIndexedTrackPicker, WatchMpdSourcePicker } from "./WatchIndexedTrackPicker";
+import { defaultIndexedTracks } from "../watch-plan";
+import { indexedMediaSelection } from "../watch-indexed-source";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { CaptureSourcePicker, RenderEndpointSelect, type NativeSourceList } from "../../components/living/CaptureSourcePicker";
+import { Btn, Chip, SwitchItem } from "../../components/living/primitives";
+import { NumberControl } from "../../components/living/NumberControl";
+import { LiveAudioExclusion } from "../../components/living/AudioExclusionSelect";
+import { useAnchoredPopover } from "../../components/living/use-anchored-popover";
+import { useCopy } from "../../ui/copy";
+import { SharingSettings } from "../../components/living/SharingSettings";
+import { AudioBitrateControl, QualityPresets, PicturePreferenceControl, PictureSettingsSummary, ResolutionControl, VideoRateControls, VideoCodecControl, EncodingExecutionControl } from "../../components/living/QualityPresets";
+import { ShareMicrophoneSettings } from "../../components/living/ShareMicrophoneSettings";
+import { QUALITY_PROFILES, VIDEO_CAPTURE_LIMITS, matchingQualityProfileId, screenAudioBitrate, type QualityProfile } from "../../media/quality";
+import { activateNativePicker } from "../../native/activation";
+import type { AppPageMediaSelection, NativeCaptureSources } from "../app-link";
+import type { ChannelController } from "../types";
+import { directForwardMediaURL, type WatchMediaSources } from "../watch-page-media";
+import { screenTitle } from "../presentation";
+import { formatMediaTime } from "../../media/media-time";
+import { channelErrorCopy, channelErrorPresentation } from "../../ui/error-presentation";
+import { ChannelDiagnosisHelp } from "../../components/ChannelDiagnosisHelp";
+import { ChannelSettingsDialog, ChannelSettingsError } from "./ChannelSettingsDialog";
+import { useSettingsAction } from "../../ui/use-settings-action";
+import { ChannelExternalInput } from "./ChannelExternalInput";
+import { ChannelAction } from "./ChannelAction";
+import { can, watchSourceSchema, type ChannelPublication } from "../protocol";
+import { DEFAULT_RELAY_CAPACITY, MAX_NAME_UNITS, MAX_RELAY_CAPACITY, MAX_WATCH_URL_BYTES } from "../../../shared/core-limits";
+import "./channel-share-control.css";
+import "./channel-interface-control.css";
+import { CaptureSourceCard } from "../../components/living/CaptureSourceCard";
+import { BrandLoader } from "../../components/living/BrandMark";
+
+function ScreenDirectLimit({ sharing, channel, roomLimit, disabled }: {
+  sharing: Extract<ChannelPublication, { kind: "screen" }>; channel: ChannelController; roomLimit: number; disabled: boolean;
+}) {
+  const { t } = useCopy();
+  const { error, run } = useSettingsAction();
+  const pending = channel.pending.has(`direct-limit:${sharing.id}`);
+  const label = t("screen.directLimit");
+  const roomDefault = t("screen.directLimitDefault", { count: String(roomLimit) });
+  const value = sharing.directLimit ?? null;
+  const change = (limit: number | null) => { void run(() => channel.setScreenDirectLimit(sharing.id, limit)); };
+  return <div aria-busy={pending}>
+    <NumberControl name="screen-direct-limit" label={label} value={value} min={1} max={MAX_RELAY_CAPACITY}
+      step={1} unit={t("room.relay.routes")} showUnit={false} placeholder={String(roomLimit)}
+      disabled={disabled || pending} onChange={change} className="c3-forwarding-limit">
+      {(input, _, reset) => <div className="c3-interface-choice">
+        <span>{label}</span>
+        <div className="c3-forwarding-value">
+          {input}
+          <Chip selected={value === null} title={roomDefault} disabled={disabled || pending} onClick={() => {
+            reset();
+            if (value !== null) change(null);
+          }}>{roomDefault}</Chip>
+        </div>
+      </div>}
+    </NumberControl>
+    <p>{t("screen.directLimitHelp")}</p>
+    {pending && <p role="status">{t("common.loading")}</p>}
+    <ChannelSettingsError error={error} />
+  </div>;
+}
+
+function ShareTitleEditor({ sharing, channel, disabled }: {
+  sharing: Extract<ChannelPublication, { kind: "screen" }>; channel: ChannelController; disabled: boolean;
+}) {
+  const { t } = useCopy();
+  const id = useId(), details = useRef<HTMLDetailsElement>(null), summary = useRef<HTMLElement>(null);
+  const [open, setOpen] = useState(false), [draft, setDraft] = useState("");
+  const { error, run } = useSettingsAction(open);
+  const pending = channel.pending.has(`title:${sharing.id}`);
+  const automatic = screenTitle({ ...sharing, title: null }, t);
+  const { message } = channelErrorPresentation(error, t);
+  const close = () => {
+    const disclosure = details.current;
+    if (!disclosure) return;
+    if (disclosure.contains(disclosure.ownerDocument.activeElement)) summary.current?.focus({ preventScroll: true });
+    disclosure.open = false;
+  };
+  return <details ref={details} className="c3-share-title" onToggle={event => {
+    if (event.target !== event.currentTarget) return;
+    setOpen(event.currentTarget.open);
+    if (event.currentTarget.open) setDraft(sharing.title ?? "");
+  }}>
+    <summary ref={summary}>{t("screen.shareTitle")}</summary>
+    {open && <form onSubmit={event => {
+      event.preventDefault();
+      void run(() => channel.setScreenTitle(sharing.id, draft.trim() || null), close);
+    }} onKeyDown={event => { if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault(); }}>
+      <label htmlFor={id}>{t("screen.shareTitle")}</label>
+      <span className="lr-input"><input id={id} value={draft} maxLength={MAX_NAME_UNITS} placeholder={automatic}
+        autoComplete="off" disabled={disabled || pending} onChange={event => setDraft(event.target.value)} aria-describedby={`${id}-help`} /></span>
+      <p id={`${id}-help`}>{t("screen.shareTitleHelp")}</p>
+      <div className="c3-share-title-actions">
+        <Btn icon="check" type="submit" cap={{ text: t("screen.save") }} title={{ text: t("screen.saveTitle") }}
+          tone="primary" size="compact" busy={pending} disabled={disabled || pending} />
+        <Btn icon="x" cap="common.cancel" title="common.cancel" quiet size="compact" disabled={pending} onClick={close} />
+      </div>
+      {message && <p className="c3-settings-error" role="alert">{message}</p>}
+    </form>}
+  </details>;
+}
+
+export type PublicationActions = (resultHost?: HTMLElement | null) => ReactNode;
+
+export type WatchReplacement = { activityId: string; onOtherSources(): void };
+
+/** The picker closes before a start runs and this control can unmount with it, so a mounted owner supplies startAction. */
+export function ChannelShareControl({ channel, roomId, publicationId, watchActivityId, compact = false, variant, stopAction, publicationActions, compactCaption, disabled, openRequested, onPickerRequestHandled, onWatch, startAction, onStopScreen }: {
+  channel: ChannelController; roomId: string; publicationId?: string; watchActivityId?: string; compact?: boolean; variant?: "split"; publicationActions?: PublicationActions; compactCaption?: boolean; disabled: boolean;
+  stopAction?: { run(): void; busy: boolean; disabled: boolean };
+  openRequested?: boolean; onPickerRequestHandled?(): void; onWatch(replacement?: WatchReplacement): void;
+  onStopScreen(roomId: string, publicationId: string): Promise<void>;
+  startAction: ReturnType<typeof useSettingsAction>;
+}) {
+  const { t } = useCopy();
+  const settingsLabel = t("screen.shareSettings");
+  const id = useId();
+  const trigger = useRef<HTMLSpanElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const splitTrigger = useRef<HTMLSpanElement>(null);
+  const settingsTrigger = useRef<HTMLSpanElement>(null);
+  const settingsPanel = useRef<HTMLDivElement>(null);
+  const request = useRef<AbortController | null>(null);
+  const [open, setOpen] = useState(false);
+  const [otherSourcesRequested, setOtherSourcesRequested] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [externalOpen, setExternalOpen] = useState(false);
+  const [sources, setSources] = useState<Exclude<NativeSourceList, { kind: "ready" }> | ({ kind: "ready" } & NativeCaptureSources)>({ kind: "browser" });
+  const { appConnected, nativeSources, startNativeScreen, startScreen } = channel;
+  const browserSupported = typeof navigator !== "undefined" && typeof navigator.mediaDevices?.getDisplayMedia === "function";
+  const cameraSupported = typeof navigator !== "undefined" && typeof navigator.mediaDevices?.getUserMedia === "function";
+  const captureRequest = channel.nativeCaptureRequest(roomId);
+  const selectedNative = channel.nativeCaptureSelection(roomId);
+  const externalInput = channel.externalInput(roomId);
+  const externalInputFailed = externalInput?.state === "error" || !!externalInput?.error;
+  const sharing = watchActivityId ? undefined : channel.state?.publications.find(publication => publication.kind === "screen" &&
+    (!publicationId || publication.id === publicationId) && publication.roomId === roomId && channel.ownedScreens.has(publication.id));
+  const watching = watchActivityId ? channel.state?.watchActivities.find(activity =>
+    activity.id === watchActivityId && activity.roomId === roomId && activity.sessionId === channel.sessionId) : undefined;
+  const pageWatch = watching && !!channel.watchPlayers.get(watching.id)?.media.page;
+  const room = channel.state?.channel.rooms.find(room => room.id === roomId);
+  const roomName = room?.name;
+  const settingsTitle = sharing && roomName
+    ? t("screen.shareSettingsInRoom", { room: roomName })
+    : settingsLabel;
+  const currentCamera = sharing ? channel.streams.get(sharing.id)?.getVideoTracks()
+    .find(track => track.readyState === "live")?.getSettings().deviceId : undefined;
+  const activeCodec = sharing ? channel.screenCodec(sharing.id) : undefined;
+  const codecMode = activeCodec?.mode ?? channel.videoCodecMode;
+  const sourceCodec = activeCodec?.primary ?? codecMode;
+  const encoderLocked = sharing ? t("host.advanced.lockedWhileSharing") : undefined;
+  const encodingExecution = (sharing ? channel.screenEncodingExecution(sharing.id) : undefined) ?? channel.encodingExecution;
+  const canChooseExecution = sources.kind === "ready" && sources.softwareEncodingCodecs.includes("h264")
+    && (sourceCodec === "auto" || sourceCodec === "h264")
+    && (sharing ? !!selectedNative?.current && !externalInput : sources.sources.length > 0 && !externalInput);
+  const pickerSources: NativeSourceList = !appConnected && sources.kind === "ready" ? { kind: "unavailable" } : sources.kind === "ready" &&
+    !(sourceCodec === "auto" ? sources.codecs.length > 0 : sources.codecs.includes(sourceCodec))
+    ? { kind: "unsupported" } : sources;
+  const screenQuality = sharing ? channel.screenQuality(sharing.id) : undefined;
+  const quality = screenQuality?.requested ?? channel.quality;
+  const shareSettings = useSettingsAction(settingsOpen, sharing?.id);
+  const microphoneAction = useSettingsAction(settingsOpen, sharing?.id);
+  const setQuality = (profile: QualityProfile) => {
+    if (sharing) void shareSettings.run(() => channel.setScreenQuality(sharing.id, profile));
+    else channel.setQuality(profile);
+  };
+  const qualityPending = !!sharing && channel.pending.has(`quality:${sharing.id}`);
+  const sourceAudio = sharing ? channel.sourceAudio(sharing.id) : undefined;
+  const systemAudioActive = sourceAudio?.sourceAudioAvailable === true;
+  const canChoosePreference = sources.kind === "ready" && sources.videoAdaptation
+    || !selectedNative?.current && (!appConnected || !!sharing);
+  const microphone = sharing ? channel.sourceMicrophone(sharing.id) : undefined;
+  const microphoneSettings = microphone?.requested ?? microphone;
+  const microphonePending = !!sharing && channel.pending.has(`source-microphone:${sharing.id}`);
+  const { sourceMicrophones } = channel;
+  const loadAudioApplications = useCallback(async (signal: AbortSignal) => (await nativeSources(signal)).sources, [nativeSources]);
+  const sharingId = sharing?.id;
+  const loadMicrophones = useCallback((signal?: AbortSignal) => sharingId ? sourceMicrophones(sharingId, signal) : Promise.resolve([]), [sharingId, sourceMicrophones]);
+  const roomMicrophone = channel.state?.voice.some(voice => voice.sessionId === channel.sessionId && !voice.muted);
+  const sourcePending = channel.pending.has(`screen:${roomId}`);
+  const busy = sourcePending || !!sharing && channel.pending.has(`source-audio:${sharing.id}`);
+  const canOpenSourcePicker = !captureRequest && !disabled && !busy && !qualityPending && !microphonePending;
+  const cancellable = !!captureRequest || sourcePending && !channel.sourceSelectionCommitting(roomId);
+  const preparation = channel.browserCapturePreparation(roomId);
+  const directLimit = settingsOpen && sharing?.kind === "screen" ? <ScreenDirectLimit key={sharing.id} sharing={sharing} channel={channel}
+    roomLimit={room?.relayCapacity ?? DEFAULT_RELAY_CAPACITY} disabled={disabled || busy} /> : undefined;
+  const label = t(sharing || watching ? "host.switchSource" : "host.start");
+  const sourceTitle = sharing && roomName
+    ? t("screen.switchRoomSource", { room: roomName })
+    : label;
+  // The inner grid scrolls independently, so its clipped outer scrollHeight cannot size placement.
+  const sourceButton = useCallback(() => trigger.current?.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]'), []);
+  const panelRef = useAnchoredPopover(trigger, panel, { maxHeight: 560, preferredHeight: 560, minVisibleHeight: 360, returnFocus: sourceButton });
+  const settingsPanelRef = useAnchoredPopover(variant === "split" ? splitTrigger : settingsTrigger, settingsPanel, { maxHeight: 640, preferredHeight: 640, minVisibleHeight: 240 });
+  const closePicker = useCallback(() => panel.current?.hidePopover(), []);
+  const close = useCallback(() => { closePicker(); settingsPanel.current?.hidePopover(); }, [closePicker]);
+  const refresh = useCallback(() => {
+    request.current?.abort();
+    const current = request.current = new AbortController();
+    setSources(previous => ({ kind: "loading", appDetected: true,
+      sources: "sources" in previous ? previous.sources : undefined }));
+    void nativeSources(current.signal).then(result => {
+      if (!current.signal.aborted) setSources({ kind: "ready", ...result });
+    }, error => {
+      if (current.signal.aborted) return;
+      if (error instanceof DOMException && error.name === "AbortError") {
+        setSources({ kind: "unavailable" });
+        return;
+      }
+      const code = error instanceof Error ? error.message : "";
+      setSources(previous => code === "app_disconnected" || code === "app_context_changed"
+        ? { kind: "unavailable" }
+        : { kind: "failed", error: code, sources: "sources" in previous ? previous.sources : undefined });
+    }).finally(() => {
+      if (request.current === current) request.current = null;
+    });
+  }, [nativeSources]);
+  const settingsNeedSources = settingsOpen && !watching && externalInput?.state !== "live"
+    && (!sharing || selectedNative?.current === true);
+  useEffect(() => {
+    return () => { request.current?.abort(); request.current = null; };
+  }, [open, settingsNeedSources, refresh]);
+  useEffect(() => {
+    if (appConnected && (open || settingsNeedSources) && !request.current) refresh();
+    if (!appConnected && !request.current) {
+      setSources(previous => {
+        if (previous.kind === "browser" || (open && previous.kind === "unavailable")) return previous;
+        return open ? { kind: "unavailable" } : { kind: "browser" };
+      });
+    }
+  }, [open, settingsNeedSources, appConnected, refresh]);
+  useLayoutEffect(() => { close(); }, [roomId, publicationId, watchActivityId, disabled, close]);
+  useEffect(() => { setExternalOpen(false); }, [roomId]);
+  useEffect(() => {
+    if ((!openRequested && !otherSourcesRequested) || !panel.current) return;
+    const source = sourceButton();
+    if (canOpenSourcePicker && source) {
+      source.scrollIntoView({ block: "nearest" });
+      panel.current.showPopover({ source });
+    }
+    if (openRequested) onPickerRequestHandled?.();
+    if (otherSourcesRequested) setOtherSourcesRequested(false);
+  }, [openRequested, otherSourcesRequested, canOpenSourcePicker, onPickerRequestHandled, sourceButton]);
+  const openWatchSource = () => {
+    close();
+    sourceButton()?.focus({ preventScroll: true });
+    onWatch(watching ? { activityId: watching.id, onOtherSources: () => setOtherSourcesRequested(true) } : undefined);
+  };
+  const start = (operation: () => Promise<void>, onSuccess?: () => void) => {
+    close();
+    void startAction.run(operation, onSuccess);
+  };
+  const inlineActions = useRef<HTMLSpanElement>(null), panelActions = useRef<HTMLDivElement>(null);
+  const [actionsHost, setActionsHost] = useState<HTMLSpanElement | null>(null);
+  const hasPublicationActions = !!publicationActions;
+  useLayoutEffect(() => {
+    if (!hasPublicationActions || !inlineActions.current) return;
+    const host = inlineActions.current.ownerDocument.createElement("span");
+    host.className = "c3-share-live-actions";
+    inlineActions.current.append(host);
+    setActionsHost(host);
+    return () => host.remove();
+  }, [hasPublicationActions, sharing?.id]);
+  useLayoutEffect(() => {
+    const target = compactCaption && !captureRequest && !cancellable ? panelActions.current : inlineActions.current;
+    if (!actionsHost || !target || actionsHost.parentElement === target) return;
+    // Finish the open settings or picker at its original anchor. The portal keeps
+    // the controls and any remote-input draft mounted when their home changes.
+    if (settingsOpen || open) return;
+    const place = () => {
+      if (actionsHost.parentElement === target || actionsHost.querySelector(":popover-open:not([role=tooltip])")) return;
+      if ("moveBefore" in target) target.moveBefore(actionsHost, null);
+      else {
+        const focused = actionsHost.ownerDocument.activeElement;
+        (target as HTMLElement).append(actionsHost);
+        if (focused instanceof HTMLElement && actionsHost.contains(focused)) {
+          (focused.checkVisibility() ? focused : settingsTrigger.current?.querySelector("button"))?.focus({ preventScroll: true });
+        }
+      }
+    };
+    place();
+    actionsHost.addEventListener("toggle", place, true);
+    return () => actionsHost.removeEventListener("toggle", place, true);
+  }, [actionsHost, compactCaption, captureRequest, cancellable, settingsOpen, open]);
+  if ((publicationId && !sharing) || (watchActivityId && !watching)) return null;
+  const hasSettings = !watching || !!sharing || pageWatch;
+  const split = variant === "split";
+  const actionTone = sharing || watching ? undefined : "primary";
+  const tonal = split && !actionTone ? " is-tonal" : "";
+  const cancelId = `${id}-cancel`;
+  const cancelLabel = preparation ? "host.capture.cancelPreparation" : "common.cancel";
+  const sourcePickerButton = <Btn icon={sharing || watching ? "switchSource" : "cast"} title={{ text: sourceTitle }} cap={compact ? undefined : { text: label }}
+      className={split ? "is-split-main" + tonal : undefined} size="compact" tone={actionTone} quiet={!split && compact}
+      hint={sharing || watching ? "hint-switch-source" : "hint-share-start"}
+      disabled={!canOpenSourcePicker} busy={sourcePending} expanded={watching ? undefined : open}
+      hasPopup="dialog" controls={watching ? undefined : id} popoverTarget={watching ? undefined : id}
+      onClick={watching ? openWatchSource : undefined} />;
+  const cancelButton = <Btn id={cancelId} icon="x" title={cancelLabel}
+      cap={compact || (split && captureRequest) ? undefined : cancelLabel} size="compact" quiet={!split}
+      className={split ? (captureRequest ? "is-split-more" : "is-split-main") : undefined}
+      hint="hint-close" hintText={preparation === "picker" ? "host.capture.chooseInSystem" : preparation ? "host.capture.preparingPicture" : undefined}
+      onClick={event => {
+        // The primary button can become the source picker during this click.
+        event?.preventDefault();
+        const ownerDocument = trigger.current?.ownerDocument;
+        const cancelButton = ownerDocument?.getElementById(cancelId);
+        void channel.cancelScreenSelection(roomId).catch(() => {}).finally(() => {
+          ownerDocument?.defaultView?.requestAnimationFrame(() => {
+            const { activeElement, body } = ownerDocument;
+            if (activeElement === body || activeElement === cancelButton) sourceButton()?.focus({ preventScroll: true });
+          });
+        });
+      }} />;
+  let primaryButton = sourcePickerButton;
+  if (captureRequest) {
+    primaryButton = <Btn icon="window" title="native.confirmInApp" cap={compact ? undefined : "native.confirmInApp"}
+      className={split ? "is-split-main" : undefined} size="compact" tone="primary" textTooltip
+      onClick={() => activateNativePicker(captureRequest.activationURL)} />;
+  } else if (split && cancellable) {
+    primaryButton = cancelButton;
+  } else if (stopAction) {
+    primaryButton = <Btn icon="stop" size="compact" tone="danger" title="host.stop" textTooltip
+      cap={compact ? undefined : "host.stop"} className={hasSettings ? "is-split-main" : undefined}
+      disabled={stopAction.disabled} busy={stopAction.busy} onClick={event => {
+        event?.preventDefault();
+        stopAction.run();
+      }} />;
+  }
+  const sourceControl = <span ref={trigger} className="c3-share-control">
+    {primaryButton}{!split && cancellable && cancelButton}
+  </span>;
+  const panelHasActions = compactCaption && hasPublicationActions && !captureRequest && !cancellable;
+  const settingsUnavailable = !!(disabled || busy || qualityPending);
+  const settingsControl = hasSettings && <span ref={settingsTrigger} className="c3-share-control">
+    <Btn icon={split ? "chevron" : "sliders"} title={{ text: settingsTitle }} cap={compact || split ? undefined : { text: settingsLabel }}
+      className={split ? "is-split-more" + tonal : undefined} hint="hint-quality" size="compact" quiet={!split} tone={split ? actionTone : undefined}
+      disabled={!panelHasActions && settingsUnavailable} busy={!panelHasActions && qualityPending} hasPopup="dialog" popoverTarget={`${id}-settings`} controls={`${id}-settings`} expanded={settingsOpen} />
+  </span>;
+  const resultHost = panelHasActions ? (settingsOpen ? panelActions.current : null) : inlineActions.current?.closest("footer");
+  return <>{actionsHost && createPortal(<>{sourceControl}{publicationActions?.(resultHost ?? null)}</>, actionsHost)}
+    <span className="c3-share-feedback" data-publication-actions={hasPublicationActions || undefined}><span className="c3-share-actions" role="group" aria-label={t("screen.screenSharing")}>
+    {split ? <span ref={splitTrigger} className="lr-btn-split">{sourceControl}{captureRequest ? cancelButton : settingsControl || <span aria-hidden="true" className="c3-action-space" />}</span>
+      : <>{hasPublicationActions ? <span ref={inlineActions} className="c3-share-inline-actions" /> : sourceControl}{settingsControl}</>}
+    {externalInput && <ChannelAction icon={externalInputFailed ? "alert" : "cast"}
+      label={externalInputFailed ? t("screen.obsFailed") : externalInput.state === "live" ? "OBS" : t("screen.obsWaiting")}
+      quiet hasPopup="dialog" onClick={() => setExternalOpen(true)} />}
+    </span>
+    {preparation ? <span className={split ? "visually-hidden" : "c3-share-wait"} role="status" aria-live="polite">
+      <span>{t(preparation === "picker" ? "host.capture.chooseInSystem" : "host.capture.preparingPicture")} {t("host.capture.cancelPreparationHint")}</span>
+    </span> : startAction.error && <span className="c3-share-wait c3-share-failure">
+      <ChannelSettingsError error={startAction.error} />
+      <Btn icon="x" title="notice.dismiss" hint="hint-close" size="dense" quiet onClick={startAction.clearError} />
+    </span>}</span>
+    <div ref={settingsPanelRef} id={`${id}-settings`} popover="auto" role="dialog" aria-label={settingsTitle} className="lr-anchored-card lr-anchored-dialog c3-quality-picker"
+      onToggle={event => { if (event.target === event.currentTarget) setSettingsOpen(event.newState === "open"); }}>
+      <header className="lr-anchored-dialog-heading"><h3>{watching ? t("watch.forward.title") : settingsLabel}</h3>
+        <ChannelAction icon="x" iconOnly quiet textTooltip label={t("room.action.close")}
+          onClick={() => settingsPanel.current?.hidePopover()} /></header>
+      <div className="lr-anchored-dialog-body">
+      {hasPublicationActions && <div ref={panelActions} className="c3-share-publication-actions" role="group" aria-label={t("host.shareControls")} />}
+      <div className="c3-share-settings-content" inert={!!hasPublicationActions && settingsUnavailable}>
+      {watching ? settingsOpen && <WatchForwardSettings channel={channel} activityId={watching.id} disabled={disabled} /> : <>
+      <div className="c3-quality-description">{sharing ? t("screen.shareSettingsHelp", { room: roomName ?? t("screen.currentRoom") })
+        : t("screen.shareSettingsNext")}<ChannelSettingsError error={shareSettings.error} /></div>
+      {settingsOpen && sharing?.kind === "screen" && <ShareTitleEditor key={sharing.id} sharing={sharing} channel={channel} disabled={disabled || busy} />}
+      {externalInput?.state === "live" ? <div className="c3-settings-panels"><p>{t("screen.obsQualityHelp")}</p>
+        <ChannelAction icon="cast" label={t("screen.obsSettings")} onClick={() => { close(); setExternalOpen(true); }} />
+        {directLimit && <details className="lr-sharing-connection"><summary>{t("host.settings.connection")}</summary>{directLimit}</details>}
+      </div>
+        : <SharingSettings id={`${id}-quality`} open={settingsOpen} busy={qualityPending || microphonePending} connection={directLimit}
+        presets={<QualityPresets selected={matchingQualityProfileId(quality)} disabled={busy} busy={qualityPending}
+          onSelect={preset => setQuality({ ...QUALITY_PROFILES[preset], maxAudioBitrate: quality.maxAudioBitrate })} />}
+        pictureSummary={<PictureSettingsSummary value={screenQuality?.applied ?? quality} />}
+        picture={<>{canChoosePreference && <PicturePreferenceControl value={quality.degradationPreference} disabled={busy || qualityPending}
+          onChange={degradationPreference => setQuality({ ...quality, degradationPreference })} />}
+          <ResolutionControl value={quality.resolution} limits={VIDEO_CAPTURE_LIMITS} disabled={busy}
+          onChange={resolution => setQuality({ ...quality, resolution })} />
+          <VideoRateControls value={quality} limits={VIDEO_CAPTURE_LIMITS} disabled={busy}
+            onChange={next => setQuality({ ...quality, ...next })} />
+          <VideoCodecControl value={codecMode} lockedReason={encoderLocked}
+            disabled={disabled || busy || !!captureRequest} onChange={channel.setVideoCodecMode} />
+          {canChooseExecution && <EncodingExecutionControl value={encodingExecution} lockedReason={encoderLocked}
+            disabled={disabled || busy || !!captureRequest} onChange={channel.setEncodingExecution} />}</>}
+        audio={<>
+          {sharing && selectedNative?.current && selectedNative.target.kind === "display" && sources.kind === "ready" && sources.systemAudio &&
+            <div className="lr-door-group lr-source-audio-settings">
+              <SwitchItem checked={systemAudioActive} label={t("host.sourcePicker.systemAudio")}
+                hint={systemAudioActive ? "hint-stop-audio" : "hint-share-audio"}
+                disabled={disabled || busy || qualityPending || microphonePending || sharing.paused}
+                onChange={audio => { void shareSettings.run(() => startNativeScreen(roomId, { ...selectedNative, audio })); }} />
+              {!selectedNative.excludeAudio && sources.renderEndpoints !== undefined && <RenderEndpointSelect onRefresh={refresh} devices={sources.renderEndpoints} value={selectedNative.renderEndpointId}
+                disabled={!selectedNative.audio || disabled || busy || qualityPending || microphonePending || sharing.paused}
+                onChange={id => { void shareSettings.run(() => startNativeScreen(roomId, { ...selectedNative, audio: true, excludeAudio: undefined, renderEndpointId: id })); }} />}
+              {!selectedNative.renderEndpointId && sources.processAudioExclusion && <LiveAudioExclusion initialSources={sources.sources} load={loadAudioApplications} value={selectedNative.excludeAudio}
+                disabled={!selectedNative.audio || disabled || busy || qualityPending || microphonePending || sharing.paused}
+                onChange={excludeAudio => { void shareSettings.run(() => startNativeScreen(roomId, { ...selectedNative, audio: true, excludeAudio, renderEndpointId: undefined })); }} />}
+            </div>}
+          {sharing && microphone && microphoneSettings && <ShareMicrophoneSettings available={microphone.available}
+            canDisable={microphone.canDisable}
+            enabled={microphone.enabled} disabled={disabled || busy} busy={microphonePending} browser={microphone.browser}
+            roomMicrophone={roomMicrophone} volume={microphoneSettings.volume} deviceId={microphoneSettings.deviceId}
+            voiceProcessing={microphoneSettings.voiceProcessing} loadDevices={loadMicrophones}
+            onEnabled={enabled => { void microphoneAction.run(() => channel.setSourceMicrophone(sharing.id, { enabled })); }}
+            onVolume={volume => { void microphoneAction.run(() => channel.setSourceMicrophone(sharing.id, { volume })); }}
+            onDevice={deviceId => { void microphoneAction.run(() => channel.setSourceMicrophone(sharing.id, { deviceId })); }}
+            onVoiceProcessing={voiceProcessing => { void microphoneAction.run(() => channel.setSourceMicrophone(sharing.id, { voiceProcessing })); }} />}
+          <ChannelSettingsError error={microphoneAction.error} />
+          <AudioBitrateControl value={sourceAudio?.bitrate ?? screenAudioBitrate(quality.maxAudioBitrate)}
+          disabled={busy || qualityPending}
+          onChange={bitrate => {
+            if (sharing) void shareSettings.run(() => channel.setSourceAudio(sharing.id, { bitrate }));
+            else setQuality({ ...quality, maxAudioBitrate: bitrate });
+          }} /></>} />}</>}
+      </div>
+      </div>
+    </div>
+    <div ref={panelRef} id={id} popover="auto" className="lr-anchored-card c3-share-picker"
+      onToggle={event => { if (event.target === event.currentTarget) setOpen(event.newState === "open"); }}>
+      {open && <CaptureSourcePicker roomName={roomName} nativeSources={pickerSources} browserSupported={browserSupported} cameraSupported={cameraSupported}
+        loadCameras={channel.cameraPreviews} initialCamera={currentCamera}
+        initialTab="window" selectionDisabled={disabled || busy || qualityPending || microphonePending}
+        initialAudio={selectedNative?.audio} initialRenderEndpointId={selectedNative?.renderEndpointId} initialExcludeAudio={selectedNative?.excludeAudio} initialShowCaptureBorder={selectedNative?.showCaptureBorder}
+        onBrowser={() => start(() => startScreen(roomId))}
+        onWatch={openWatchSource}
+        onCamera={deviceId => start(() => startScreen(roomId, "camera", deviceId))}
+        onExternalInput={channel.externalScreenInputAvailable ? () => {
+          close();
+          if (externalInput) setExternalOpen(true);
+          else start(() => channel.startExternalScreen(roomId), () => setExternalOpen(true));
+        } : undefined}
+        onNative={selection => start(() => startNativeScreen(roomId, selection))}
+        onPreview={channel.nativePreview} onRefresh={refresh} onCancel={closePicker} />}
+    </div>
+    {externalOpen && externalInput && <ChannelExternalInput input={externalInput} busy={channel.pending.has(`stop:${externalInput.publicationId}`) || channel.sourceSelectionCommitting(roomId)}
+      onStop={() => {
+        const close = () => setExternalOpen(false);
+        if (externalInput.state === "live") { close(); void onStopScreen(roomId, externalInput.publicationId); }
+        else void channel.cancelExternalScreen(roomId).then(close).catch(() => {});
+      }} onClose={() => setExternalOpen(false)} />}
+  </>;
+}
+
+function WatchForwardSettings({ channel, activityId, disabled }: { channel: ChannelController; activityId: string; disabled: boolean }) {
+  const { t } = useCopy();
+  const [sources, setSources] = useState<WatchMediaSources | null>(null);
+  const discovery = useRef<AbortController | null>(null);
+  useEffect(() => () => discovery.current?.abort(), [activityId]);
+  const cancel = () => { discovery.current?.abort(); discovery.current = null; setSources(null); };
+  const { error, run } = useSettingsAction();
+  const activity = channel.state?.watchActivities.find(value => value.id === activityId);
+  const busy = channel.pending.has(`watch-source:${activityId}`);
+  const retained = channel.watchPlayers.get(activityId)?.media.retainedByteSource;
+  const failure = error ?? sources?.error;
+  const forward = (choice: AppPageMediaSelection) => {
+    discovery.current?.abort();
+    const controller = discovery.current = new AbortController();
+    void run(() => channel.setWatchByteSource(activityId, choice, controller.signal));
+  };
+  return <div className="c3-watch-forward-settings c3-external-input">
+    <p>{t("watch.forward.upload")}</p>
+    {activity?.byteSource ? <><p role="status">{t("watch.forward.active")}</p>
+      <Btn icon="stop" title="watch.forward.stop" cap="watch.forward.stop" disabled={disabled || busy} busy={busy}
+        onClick={() => { void run(() => channel.setWatchByteSource(activityId, null), cancel); }} /></>
+      : retained ? <Btn icon="share" title="watch.forward.resume" cap="watch.forward.resume" disabled={disabled || busy} busy={busy}
+        onClick={() => forward(retained.resourceId)} />
+      : sources === null ? <>
+        {busy ? <div className="lr-source-picker-status" role="status"><BrandLoader /><span>{t("common.loading")}</span></div>
+          : <Btn icon="share" title="watch.forward.prepare" cap="watch.forward.prepare" disabled={disabled}
+            onClick={() => { discovery.current?.abort(); const controller = discovery.current = new AbortController();
+              const publish = (value: WatchMediaSources) => { if (!controller.signal.aborted) setSources(value); };
+              void run(() => channel.watchMediaChoices(activityId, controller.signal, publish), publish); }} />}
+        {busy && <Btn icon="x" quiet title="common.cancel" cap="common.cancel" onClick={cancel} />}
+      </> : <>
+        {sources.choices.length > 0 && <><p>{t("watch.forward.choose")}</p><div className="lr-source-picker-list" data-text-list>
+          {sources.choices.map(choice => {
+            const source = new URL(choice.displayURL), name = choice.name || source.host;
+            return <CaptureSourceCard key={choice.id} title={name} description={source.host + source.pathname}
+              action={t("watch.forward.enableNamed", { name })} icon="play" hint="hint-source-picker"
+              disabled={disabled || busy} onSelect={() => forward(choice.id)} />;
+          })}
+        </div></>}
+        <WatchIndexedTrackPicker choices={sources.indexed} onRetry={sources.retryIndexed} disabled={disabled} busy={busy}
+          onConfirm={(videoId, audioId) => {
+            const video = sources.indexed.find(value => value.candidate.id === videoId)?.inspection;
+            const audio = audioId ? sources.indexed.find(value => value.candidate.id === audioId)?.inspection : undefined;
+            if (video) forward(indexedMediaSelection(video, audio));
+          }} />
+        {sources.mpd.length > 0 && <WatchMpdSourcePicker choices={sources.mpd} disabled={disabled} busy={busy} onConfirm={forward}
+          onInspect={(choiceId, signal) => run(async () => {
+            const catalog = await channel.inspectWatchMpdSource(activity!.roomId, choiceId, signal, activityId);
+            if (!signal.aborted) setSources(previous => {
+              if (!previous) return previous;
+              for (const value of previous.mpd) { delete value.catalog; delete value.error; }
+              const choice = previous.mpd.find(value => value.candidate.id === choiceId);
+              if (choice) choice.catalog = catalog;
+              return { ...previous };
+            });
+          })} />}
+        {!sources.choices.length && !sources.indexed.length && !sources.mpd.length && <p role="status">{t("watch.forward.none")}</p>}
+        <Btn icon="x" quiet title="common.cancel" cap="common.cancel" disabled={busy} onClick={cancel} />
+      </>}
+    {failure && <p className="c3-settings-error" role="alert">{channelErrorPresentation(failure, t).message}</p>}
+  </div>;
+}
+
+export function WatchSourceDialog({ channel, roomId, activityId, replacing = false, initialURL = "", onOtherSources, onClose }: {
+  channel: ChannelController; roomId: string; activityId?: string; replacing?: boolean; initialURL?: string;
+  onOtherSources?(): void; onClose(): void;
+}) {
+  const { t } = useCopy();
+  const [url, setURL] = useState(initialURL);
+  const { error, run, clearError } = useSettingsAction();
+  const page = channel.watchPage(roomId, activityId);
+  const confirmLabel = activityId ? "watch.start" : replacing ? "watch.switchVideo" : "watch.startVideo";
+  const windowAction = useSettingsAction(!!page, page?.pageId);
+  const preview = !activityId ? channel.watchPreview(roomId) : undefined;
+  const closeAfterPublish = () => { if (!channel.watchPreview(roomId) && !channel.watchPage(roomId)?.watchSources) onClose(); };
+  const portableEmbed = canMoveWatchEmbed() && !!watchEmbed(url.trim());
+  const mediaURL = URL.canParse(url.trim()) ? new URL(url.trim()) : null;
+  const validURL = mediaURL !== null && watchSourceSchema.safeParse({ kind: "media", url: mediaURL.href }).success;
+  const directFile = validURL && directWatchFormat(mediaURL) !== undefined;
+  const addressAction = channel.pagePlayer && validURL && !portableEmbed && !directFile ? "watch.openPage" : confirmLabel;
+  const appPageAvailable = channel.appConnected && channel.pagePlayer;
+  const pageSources = !activityId ? page?.watchSources : undefined;
+  const sourceCandidate = page?.candidates.find(candidate => candidate.id === pageSources?.candidateId);
+  type SourceChoice =
+    | { kind: "direct" | "forward"; id: string }
+    | { kind: "current"; url: string }
+    | { kind: "website" }
+    | { kind: "indexed"; videoId: string; audioId?: string }
+    | { kind: "mpd"; selection: Parameters<ChannelController["selectWatchMpdSource"]>[1] };
+  const [sourceDraft, setSourceDraft] = useState<{ pageId: string; candidateId: string; choice: SourceChoice }>();
+  const videos = page?.candidates ?? [];
+  const videoName = (video: typeof videos[number], index: number) => video.title || t("watch.videoNumber", { number: String(index + 1) });
+  const describeChoice = (choice: SourceChoice) => {
+    switch (choice.kind) {
+      case "current":
+        if (pageSources?.currentURL === choice.url)
+          return { name: sourceCandidate?.title || t("watch.video"), capability: t("watch.forward.direct") };
+        return;
+      case "direct":
+      case "forward": {
+        const entry = pageSources?.choices.find(entry => entry.id === choice.id);
+        if (entry) return { name: entry.name || new URL(entry.displayURL).hostname,
+          capability: t(choice.kind === "direct" ? "watch.forward.direct" : directForwardMediaURL(entry) ? "watch.forward.originFallback" : "watch.forward.upload") };
+        return;
+      }
+      case "website":
+        if (sourceCandidate?.pageURL) return { name: sourceCandidate.title || t("watch.video"), capability: t("watch.browserSource.skip") };
+        return;
+      case "indexed": {
+        const video = pageSources?.indexed.find(entry => entry.candidate.id === choice.videoId && entry.inspection?.metadata.kind === "video");
+        if (video && (!choice.audioId || pageSources?.indexed.some(entry => entry.candidate.id === choice.audioId && entry.inspection?.metadata.kind === "audio"))) {
+          return { name: video.candidate.name || t("watch.video"), capability: t("watch.forward.upload") };
+        }
+        return;
+      }
+      case "mpd": {
+        const { sourceId, videoId, audioId } = choice.selection;
+        const entry = pageSources?.mpd.find(entry => entry.catalog?.sourceId === sourceId);
+        const tracks = entry?.catalog?.tracks;
+        if (tracks?.some(track => track.id === videoId && track.kind === "video")
+          && (!audioId || tracks.some(track => track.id === audioId && track.kind === "audio"))) {
+          return { name: entry?.candidate.name || t("watch.video"), capability: t("watch.forward.upload") };
+        }
+        return;
+      }
+    }
+  };
+  const sourceOptions = (pageSources?.choices ?? []).map(entry => {
+    const direct = { kind: "direct", id: entry.id } as const;
+    const forward = { kind: "forward", id: entry.id } as const;
+    return directForwardMediaURL(entry) ? { preferred: forward, alternate: direct } : { preferred: direct, alternate: forward };
+  });
+  const website = { kind: "website" } as const;
+  const current = pageSources?.currentURL ? { kind: "current", url: pageSources.currentURL } as const : undefined;
+  const staged = sourceDraft && sourceDraft.pageId === page?.pageId && sourceDraft.candidateId === pageSources?.candidateId
+    ? sourceDraft.choice : undefined;
+  const hasTrackChoices = !!(pageSources?.indexed.length || pageSources?.mpd.length);
+  const suggestedTracks = pageSources && !sourceOptions.length && !pageSources.mpd.length
+    ? defaultIndexedTracks(pageSources.indexed, sourceCandidate?.duration) : undefined;
+  const choice = staged ?? current ?? (suggestedTracks ? { kind: "indexed", ...suggestedTracks } as const
+    : !hasTrackChoices && sourceOptions.length === 1 ? sourceOptions[0].preferred : undefined);
+  const source = choice && describeChoice(choice);
+  const selectedOption = choice?.kind === "direct" || choice?.kind === "forward"
+    ? sourceOptions.find(option => option.preferred.id === choice.id) : undefined;
+  const sourceTitle = sourceCandidate?.title || t("watch.video");
+  const stageSource = (choice: SourceChoice) => {
+    if (!page || !pageSources) return;
+    clearError();
+    setSourceDraft({ pageId: page.pageId, candidateId: pageSources.candidateId, choice });
+  };
+  const commitSource = (choice: SourceChoice) => {
+    switch (choice.kind) {
+      case "current": return channel.selectWatchBrowserSource(roomId, choice);
+      case "website": return channel.selectWatchBrowserSource(roomId, null);
+      case "direct": return channel.selectWatchBrowserSource(roomId, choice.id);
+      case "forward": return channel.selectWatchForwardSource(roomId, choice.id);
+      case "indexed": return channel.selectWatchIndexedSource(roomId, choice.videoId, choice.audioId);
+      case "mpd": return channel.selectWatchMpdSource(roomId, choice.selection);
+    }
+  };
+  const pageSourcesHeading = useRef<HTMLHeadingElement>(null);
+  const pageInstruction = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    if (pageSources) pageSourcesHeading.current?.focus();
+    else if (page) pageInstruction.current?.focus();
+  }, [!!page, pageSources?.candidateId, !!preview]);
+  const committing = !activityId && channel.sourceSelectionCommitting(roomId);
+  const busy = committing || channel.pending.has(activityId ? `watch-video:${activityId}` : `screen:${roomId}`);
+  const prepareExistingWatch = () => { void run(() => channel.prepareWatchPage(roomId, initialURL, activityId)); };
+  useEffect(() => {
+    if (activityId) prepareExistingWatch();
+  }, [roomId, activityId]);
+  const prepareVideo = (id: string) => {
+    setSourceDraft(undefined);
+    return run(() => channel.selectWatchPage(roomId, id, undefined, "choose-source"));
+  };
+  // An element-bound source opens its private preview. Other resources stay in this picker.
+  const chooseVideo = (id: string) => {
+    setSourceDraft(undefined);
+    if (activityId) void run(() => channel.selectWatchPage(roomId, id, activityId), committed => { if (committed) onClose(); });
+    else void run(() => channel.startPageWatch(roomId, id), closeAfterPublish);
+  };
+  const otherVideos = pageSources && videos.length > 1 && <section className="c3-external-input">
+    <h3>{t("watch.chooseAnotherVideo")}</h3>
+    <div className="lr-source-picker-list c3-watch-source-list" data-text-list>
+      {videos.filter(video => video.id !== sourceCandidate?.id).map(video => {
+        const index = videos.indexOf(video);
+        return <CaptureSourceCard key={video.id} title={videoName(video, index)}
+          action={t("watch.selectVideoNamed", { name: video.title || String(index + 1) })}
+          icon="play" disabled={busy} onSelect={() => chooseVideo(video.id)} />;
+      })}
+    </div>
+  </section>;
+  const changeAddress = !activityId && <Btn icon="arrowLeft" quiet size="compact" title="watch.changeAddress" cap="watch.changeAddress" disabled={busy}
+    onClick={() => { void run(async () => {
+      setURL(page?.url || url);
+      await channel.cancelScreenSelection(roomId);
+    }); }} />;
+  const failure = channelErrorCopy(error ?? pageSources?.error);
+  const close = () => {
+    if (!activityId && channel.sourceSelectionCommitting(roomId)) return;
+    if (activityId) channel.cancelWatchPage(activityId);
+    else if (busy || page || preview) void channel.cancelScreenSelection(roomId).catch(() => {});
+    onClose();
+  };
+  return <ChannelSettingsDialog compact className="c3-watch-source-dialog" title={t(replacing ? "watch.switchVideo" : "watch.start")} caption={channel.state?.channel.rooms.find(room => room.id === roomId && can(room, "read"))?.name} error={failure} onClose={close} closeDisabled={committing}>
+    {preview?.presentation?.kind === "embed" ? <WatchEmbedPreview media={preview} busy={busy}
+      confirmLabel={confirmLabel} onConfirm={() => { void run(() => channel.confirmWatchPreview(roomId, preview), onClose); }} onCancel={close}
+      onOriginalPage={appPageAvailable ? () => { void run(async () => {
+        await channel.discardWatchPreview(roomId, preview);
+        await channel.cancelScreenSelection(roomId); await channel.prepareWatchPage(roomId, url.trim());
+    }); } : undefined} /> : preview ? <PrivateWatchPreview media={preview} busy={busy} confirmLabel={confirmLabel}
+      sourceName={(staged && source?.name) || sourceCandidate?.title}
+      onConfirm={() => { void run(() => channel.confirmWatchPreview(roomId, preview), onClose); }}
+      discardLabel={!page ? "watch.changeAddress" : pageSources ? "watch.browserSource.title" : "watch.chooseAnotherVideo"}
+      onDiscard={() => { void run(() => page ? channel.discardWatchPreview(roomId, preview) : channel.cancelScreenSelection(roomId)); }}>
+      {page?.sharesVideoLink && <p>{t("watch.forward.addressShared")}</p>}
+      {page && changeAddress}</PrivateWatchPreview>
+      : page ? <div className="c3-settings-panels c3-external-input">
+      <p className="lr-source-option-copy"><small>{t("watch.url")}</small><span>{page.url}</span></p>
+      {pageSources ? <>
+        <h3 ref={pageSourcesHeading} tabIndex={-1}>{sourceTitle}</h3>
+        {source ? <p className="lr-source-option-copy">{source.name !== sourceTitle && <strong>{source.name}</strong>}<small>{source.capability}</small></p>
+          : <p role="status">{t(sourceOptions.length || sourceCandidate?.pageURL || hasTrackChoices ? "watch.browserSource.title" : "watch.waitForVideo")}</p>}
+        <Btn icon="play" tone="primary" title={choice?.kind === "website" ? confirmLabel : "screen.localPreview"}
+          cap={choice?.kind === "website" ? confirmLabel : "screen.localPreview"} busy={busy} disabled={busy || !source}
+          onClick={() => { if (choice && source) { stageSource(choice); void run(() => commitSource(choice), closeAfterPublish); } }} />
+        {(current || sourceOptions.length > 0) && <div className="lr-source-picker-list c3-watch-source-list" data-text-list>
+          {current && <CaptureSourceCard title={t("watch.forward.direct")} action={t("watch.forward.direct")} icon="play"
+            selected={choice?.kind === "current"} disabled={busy} onSelect={() => stageSource(current)} />}
+          {sourceOptions.map(option => {
+            const detail = describeChoice(option.preferred);
+            if (!detail) return null;
+            return <CaptureSourceCard key={option.preferred.id} title={detail.name}
+              action={detail.name} icon="play" selected={selectedOption === option}
+              disabled={busy} onSelect={() => stageSource(option.preferred)} />;
+          })}
+        </div>}
+        {selectedOption && <details className="c3-settings-details">
+          <summary>{t("watch.playbackMethod")}</summary>
+          <select className="lr-select" aria-label={t("watch.playbackMethod")} value={choice?.kind} disabled={busy}
+            onChange={event => stageSource(event.target.value === selectedOption.preferred.kind ? selectedOption.preferred : selectedOption.alternate)}>
+            {[selectedOption.preferred, selectedOption.alternate].map(option =>
+              <option key={option.kind} value={option.kind}>{describeChoice(option)?.capability}</option>)}
+          </select>
+        </details>}
+        {sourceCandidate?.pageURL && <CaptureSourceCard title={t("watch.browserSource.skip")} description={t("watch.browserSource.originalHelp")}
+          action={t("watch.browserSource.skip")} icon="globe" selected={choice?.kind === "website"}
+          disabled={busy} onSelect={() => stageSource(website)} />}
+        {hasTrackChoices && <details className="c3-settings-details" open={source ? undefined : true}>
+          <summary>{t("watch.forward.trackOptions")}</summary>
+          <WatchIndexedTrackPicker choices={pageSources.indexed} onRetry={pageSources.retryIndexed} busy={busy} mainPlayback confirmLabel="watch.useTracks"
+            onConfirm={(videoId, audioId) => stageSource({ kind: "indexed", videoId, audioId })} />
+          {pageSources.mpd.length > 0 && <WatchMpdSourcePicker choices={pageSources.mpd} busy={busy} mainPlayback confirmLabel="watch.useTracks"
+            onInspect={(choiceId, signal) => run(() => channel.inspectWatchMpdSource(roomId, choiceId, signal))}
+            onConfirm={selection => stageSource({ kind: "mpd", selection })} />}
+        </details>}
+        {otherVideos}
+      </> : <>
+        <p ref={pageInstruction} tabIndex={-1}>{t(busy ? "watch.preparingVideo" : videos.length ? "watch.chooseVideo" : "watch.waitForVideo")}</p>
+        {videos.length > 0 && <div className="lr-source-picker-list c3-watch-source-list" data-text-list>
+          {videos.map((video, index) => <CaptureSourceCard key={video.id} title={videoName(video, index)}
+            description={video.duration ? formatMediaTime(video.duration) : undefined}
+            action={t("watch.selectVideoNamed", { name: video.title || String(index + 1) })}
+            icon="play" disabled={busy} onSelect={() => chooseVideo(video.id)} />)}
+        </div>}
+        {!activityId && videos.length > 0 && <details className="c3-settings-details">
+          <summary>{t("watch.manual")}</summary>
+          <p>{t("watch.manualHelp")}</p>
+          <div className="lr-source-picker-list c3-watch-source-list" data-text-list>
+            {videos.map((video, index) => <CaptureSourceCard key={video.id} title={videoName(video, index)}
+              action={t("watch.manualNamed", { name: video.title || String(index + 1) })}
+              icon="sliders" disabled={busy} onSelect={() => { void prepareVideo(video.id); }} />)}
+          </div>
+        </details>}
+      </>}
+      <div className="c3-share-title-actions">
+        {changeAddress}
+        <Btn icon="window" quiet size="compact" title="watch.openedPage" cap="watch.openedPage" onClick={() => { void windowAction.run(() => channel.focusWatchPage(roomId, activityId)); }} />
+        <Btn icon="x" quiet size="compact" title="common.cancel" cap="common.cancel" disabled={committing} onClick={close} />
+      </div>
+      <ChannelSettingsError error={windowAction.error} />
+    </div> : activityId ? <div className="c3-settings-panels c3-external-input"><p role="status">{busy ? t("watch.openingPage") : t("watch.pageUnavailable")}</p>
+      <div className="c3-share-title-actions">
+        {busy ? <BrandLoader /> : <Btn icon="refresh" title="common.retry" cap="common.retry" onClick={prepareExistingWatch} />}
+        <Btn icon="x" quiet title="common.cancel" cap="common.cancel" onClick={close} />
+      </div></div> : <form className="c3-settings-panels c3-external-input" onSubmit={event => {
+      event.preventDefault();
+      // One address and one press: which kind of address it is, and how it reaches people, is the session's to find out.
+      void run(() => channel.watchTogether(roomId, url.trim()), outcome => { if (outcome === "started") onClose(); });
+    }} onKeyDown={event => { if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault(); }}>
+      <p>{t("watch.urlHelp")}</p>
+      <label className="c3-external-input-field">{t("watch.url")}<span className="lr-input">
+        <input type="url" autoFocus required maxLength={MAX_WATCH_URL_BYTES} value={url} placeholder="https://example.com/video.mp4" disabled={busy}
+          onChange={event => setURL(event.target.value)} autoComplete="off" />
+      </span></label>
+      {!channel.pagePlayer && !portableEmbed && !directFile && <p>{t(channel.appConnected ? "watch.pageUnsupported" : "watch.connectApp")}</p>}
+      <div className="c3-share-title-actions">
+        <div className="c3-share-title-actions">
+          <Btn type="submit" icon="play" tone="primary" title={addressAction} cap={addressAction} busy={busy} disabled={busy || !validURL} />
+        </div>
+        <div className="c3-share-title-actions">
+          {onOtherSources && <Btn icon="cast" quiet title="watch.otherSources" cap="watch.otherSources" disabled={busy} onClick={() => {
+            close();
+            onOtherSources();
+          }} />}
+          <Btn icon="x" quiet title="common.cancel" cap="common.cancel" disabled={committing} onClick={close} />
+        </div>
+      </div>
+    </form>}
+    {failure?.diagnosis && <ChannelDiagnosisHelp diagnosis={failure.diagnosis} />}
+  </ChannelSettingsDialog>;
+}

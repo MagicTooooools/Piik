@@ -1,0 +1,870 @@
+//! A Quick Tunnel is one owned cloudflared child; cloudflared owns reconnection.
+//! A site's public address is a [`Link`]: the site outlives the child that carries it.
+use anyhow::{bail, Context, Result};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    process::{Child, Command},
+    sync::{oneshot, watch},
+    task::JoinHandle,
+    time::{timeout_at, Instant},
+};
+use url::Url;
+use uuid::Uuid;
+
+/// Once registered, how long the App asks the new public name for its first answer.
+const HEALTH_CHECK_WINDOW: Duration = Duration::from_secs(30);
+/// A terminated child may leave its last pipe open in a descendant. Only drain buffered diagnostics.
+const EXIT_OUTPUT_GRACE: Duration = Duration::from_secs(1);
+/// How often a name that has not answered yet is asked again.
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_LOG_LINE: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub struct Failure {
+    ended: Ended,
+    detail: String,
+}
+impl Failure {
+    fn new(reason: &'static str, detail: impl std::fmt::Display) -> Self {
+        Self {
+            ended: Ended::of(reason),
+            detail: detail.to_string(),
+        }
+    }
+}
+
+/// Why a site has no carrier: a fixed class, and the child's exit code where it exited by itself.
+/// Diagnostics retain only recognized progress and numeric HTTP status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub reason: &'static str,
+    pub status: Option<i32>,
+    progress: Progress,
+}
+impl Ended {
+    const fn of(reason: &'static str) -> Self {
+        Self { reason, status: None, progress: Progress::NotObserved }
+    }
+}
+/// Printed by the pinned provider as JSON progress and a plain final CLI error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Progress {
+    NotObserved,
+    RequestingAddress,
+    AddressRequestFailed,
+    AddressResponseInvalid,
+    AllocationHttpStatus(u16),
+    AddressRejected,
+    AwaitingEdgeRegistration,
+    EdgeRegistered,
+}
+
+impl Progress {
+    fn allocation(message: &str) -> Option<Self> {
+        let message = message.trim_end();
+        if message == "Requesting new quick Tunnel on trycloudflare.com..." {
+            Some(Self::RequestingAddress)
+        } else if let Some(status) = message.strip_prefix("quick tunnel provisioning failed with status ") {
+            let code = status.split_once(':').map_or(status, |(code, _)| code);
+            let status = code
+                .parse::<u16>()
+                .ok()
+                .filter(|value| code.len() == 3 && (100..=599).contains(value));
+            Some(status.map_or(Self::AddressRejected, Self::AllocationHttpStatus))
+        } else if message == "quick tunnel provisioning failed" || message.starts_with("quick tunnel provisioning failed:") {
+            Some(Self::AddressRejected)
+        } else if message.starts_with("failed to request quick Tunnel:") {
+            Some(Self::AddressRequestFailed)
+        } else if message.starts_with("failed to unmarshal quick Tunnel:") || message.starts_with("failed to read quick-tunnel response:") {
+            Some(Self::AddressResponseInvalid)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+impl std::error::Error for Failure {}
+
+pub struct Tunnel {
+    origin: String,
+    // Dropping an unfinished start or a live owner also wakes the child owner.
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<Result<Ended>>>,
+}
+
+impl Tunnel {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Resolves when the child is gone, with how it went.
+    pub async fn wait(&mut self) -> Ended {
+        let Some(task) = self.task.as_mut() else {
+            return Ended::of("tunnel-stopped");
+        };
+        let result = task.await;
+        self.task = None;
+        match result {
+            Ok(Ok(ended)) => ended,
+            // Our own description of what went wrong with the child, never its output.
+            Ok(Err(error)) => {
+                log::warn!(target: "piik.app", "public tunnel failed: {error}");
+                Ended::of("tunnel-failed")
+            }
+            Err(_) => Ended::of("tunnel-failed"),
+        }
+    }
+
+    pub async fn close(mut self) -> Ended {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.wait().await
+    }
+}
+
+/// Asks a public address for this site's own health marker, as a visitor's request would.
+pub type Probe = std::sync::Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// What a site started with a temporary public address has for one at a moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Address {
+    Acquiring,
+    /// `reachable` is what asking the address by its public name from this computer last found.
+    /// It is a report: this computer's own name service or proxy can fail a name that works.
+    Published { origin: String, reachable: bool },
+    Unavailable(Ended),
+}
+impl Address {
+    pub fn origin(&self) -> Option<&str> {
+        match self {
+            Self::Published { origin, .. } => Some(origin),
+            _ => None,
+        }
+    }
+}
+
+enum Carrier {
+    Acquiring {
+        cancel: watch::Sender<bool>,
+        task: JoinHandle<std::result::Result<(Tunnel, bool), Ended>>,
+    },
+    Published { tunnel: Tunnel, reachable: bool },
+    Unavailable(Ended),
+}
+
+/// The temporary public address of one local site, which outlives every carrier of it. A carrier is
+/// acquired when the site starts and when its person asks, and at no other time.
+pub struct Link {
+    executable: PathBuf,
+    local_origin: String,
+    probe: Probe,
+    /// How long to check a registered public name before reporting it as unconfirmed.
+    patience: Duration,
+    carrier: Carrier,
+}
+
+impl Link {
+    pub fn acquiring(executable: PathBuf, local_origin: String, probe: Probe) -> Self {
+        let mut link = Self {
+            executable,
+            local_origin,
+            probe,
+            patience: HEALTH_CHECK_WINDOW,
+            carrier: Carrier::Unavailable(Ended::of("tunnel-stopped")),
+        };
+        link.acquire();
+        link
+    }
+
+    pub fn address(&self) -> Address {
+        match &self.carrier {
+            Carrier::Acquiring { .. } => Address::Acquiring,
+            Carrier::Published { tunnel, reachable } => Address::Published {
+                origin: tunnel.origin().to_owned(),
+                reachable: *reachable,
+            },
+            Carrier::Unavailable(ended) => Address::Unavailable(*ended),
+        }
+    }
+
+    /// Resolves with the new address when it changes: an acquisition finished either way, or the
+    /// carrier ended. Never resolves while there is no carrier and none is being acquired.
+    pub async fn changed(&mut self) -> Address {
+        self.carrier = match &mut self.carrier {
+            Carrier::Unavailable(_) => std::future::pending().await,
+            Carrier::Published { tunnel, .. } => Carrier::Unavailable(tunnel.wait().await),
+            Carrier::Acquiring { task, .. } => match task.await {
+                Ok(Ok((tunnel, reachable))) => Carrier::Published { tunnel, reachable },
+                Ok(Err(ended)) => Carrier::Unavailable(ended),
+                Err(_) => Carrier::Unavailable(Ended::of("tunnel-failed")),
+            },
+        };
+        if let Carrier::Unavailable(ended) = &self.carrier {
+            log::warn!(target: "piik.app", "no public address: {} {:?} cloudflared={:?}", ended.reason, ended.status, ended.progress);
+        }
+        self.address()
+    }
+
+    /// The person asks for another address. An acquisition already under way is the answer.
+    pub async fn replace(&mut self) -> Address {
+        if !matches!(self.carrier, Carrier::Acquiring { .. }) {
+            self.retire().await;
+            self.acquire();
+        }
+        self.address()
+    }
+
+    /// End only an outstanding request. A late click cannot retire a published address.
+    pub async fn cancel(&mut self) -> Address {
+        if matches!(self.carrier, Carrier::Acquiring { .. }) {
+            self.retire().await;
+        }
+        self.address()
+    }
+
+    /// What asking the address found, where it is still the address that was asked.
+    pub fn checked(&mut self, asked: &str, found: bool) -> Address {
+        if let Carrier::Published { tunnel, reachable } = &mut self.carrier {
+            if tunnel.origin() == asked {
+                *reachable = found;
+            }
+        }
+        self.address()
+    }
+
+    pub async fn close(mut self) {
+        self.retire().await;
+    }
+
+    fn acquire(&mut self) {
+        let (cancel, cancelled) = watch::channel(false);
+        let (executable, local_origin) = (self.executable.clone(), self.local_origin.clone());
+        let (probe, patience) = (self.probe.clone(), self.patience);
+        let task = tokio::spawn(async move {
+            let stopped = |mut cancelled: watch::Receiver<bool>| async move {
+                let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+            };
+            let mut tunnel = start(&executable, &local_origin, stopped(cancelled.clone()))
+                .await
+                .map_err(|failure| failure.ended)?;
+            // A new name can take a moment to answer. It is asked before it is given out, and one
+            // that still does not answer is given out as such: the failure may be this computer's.
+            let deadline = Instant::now() + patience;
+            let origin = tunnel.origin().to_owned();
+            let asking = async {
+                loop {
+                    // The time ends a question that is still out.
+                    if matches!(timeout_at(deadline, probe(origin.clone())).await, Ok(true)) {
+                        return true;
+                    }
+                    if Instant::now() + PROBE_INTERVAL > deadline {
+                        return false;
+                    }
+                    tokio::time::sleep(PROBE_INTERVAL).await;
+                }
+            };
+            let outcome = tokio::select! {
+                biased;
+                _ = stopped(cancelled) => Err(Ended::of("tunnel-stopped")),
+                // A program that ended while its name was asked carries nothing to give out.
+                ended = tunnel.wait() => Err(ended),
+                reachable = asking => Ok(reachable),
+            };
+            match outcome {
+                Ok(reachable) => Ok((tunnel, reachable)),
+                Err(ended) => {
+                    tunnel.close().await;
+                    Err(ended)
+                }
+            }
+        });
+        self.carrier = Carrier::Acquiring { cancel, task };
+    }
+
+    async fn retire(&mut self) {
+        match std::mem::replace(&mut self.carrier, Carrier::Unavailable(Ended::of("tunnel-stopped"))) {
+            Carrier::Published { tunnel, .. } => {
+                tunnel.close().await;
+            }
+            Carrier::Acquiring { cancel, task } => {
+                cancel.send_replace(true);
+                // An acquisition that had just finished hands its carrier over to be closed.
+                if let Ok(Ok((tunnel, _))) = task.await {
+                    tunnel.close().await;
+                }
+            }
+            Carrier::Unavailable(_) => {}
+        }
+    }
+}
+
+/// The provider owns registration and transport fallback until the caller cancels. A returned tunnel is closed
+/// after the caller has drained its local service, preserving ordered App shutdown.
+pub async fn start(
+    executable: &Path,
+    local_origin: &str,
+    cancelled: impl Future<Output = ()>,
+) -> std::result::Result<Tunnel, Failure> {
+    let config = TemporaryConfig::new().map_err(|error| Failure::new("tunnel-start", error))?;
+    let mut command = Command::new(executable);
+    command
+        .args(["tunnel", "--config"])
+        .arg(&config.0)
+        .args([
+            "--no-autoupdate",
+            "--loglevel",
+            "info",
+            "--output",
+            "json",
+            "--protocol",
+            "auto",
+            "--max-edge-addr-retries",
+            "0",
+            "--url",
+            local_origin,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // An inherited named-tunnel selection must not replace this Quick Tunnel.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|key| key.to_ascii_uppercase().starts_with("TUNNEL_"))
+        {
+            command.env_remove(key);
+        }
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    #[cfg(windows)]
+    let job = piik_channel_native::windows_job::Job::new()
+        .map_err(|error| Failure::new("tunnel-start", error))?;
+    let mut child = command.spawn().map_err(|error| {
+        Failure::new(
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) {
+                "tunnel-unavailable"
+            } else {
+                "tunnel-start"
+            },
+            error,
+        )
+    })?;
+    let setup = (|| -> Result<_> {
+        #[cfg(windows)]
+        job.assign(
+            child
+                .raw_handle()
+                .context("missing tunnel process handle")?,
+        )?;
+        let stdout = piik_channel_native::child_output::stdout(&mut child)?;
+        let stderr = piik_channel_native::child_output::stderr(&mut child)?;
+        Ok((stdout, stderr))
+    })();
+    let (stdout, stderr) = match setup {
+        Ok(streams) => streams,
+        Err(error) => {
+            child
+                .kill()
+                .await
+                .map_err(|error| Failure::new("tunnel-start", error))?;
+            return Err(Failure::new("tunnel-start", error));
+        }
+    };
+    let (ready, registered) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        #[cfg(windows)]
+        let _job = job;
+        let _config = config;
+        let result = supervise(&mut child, stdout, stderr, ready, stopped).await;
+        // Every exit (including malformed output and a dropped startup future)
+        // joins the child before releasing its temporary configuration.
+        if child.try_wait()?.is_none() {
+            child.kill().await.context("public tunnel could not stop")?;
+        }
+        result
+    });
+    let mut tunnel = Tunnel {
+        origin: String::new(),
+        stop: Some(stop),
+        task: Some(task),
+    };
+    let acquired = tokio::select! {
+        biased;
+        _ = cancelled => Err(Failure::new("tunnel-stopped", "public tunnel startup cancelled")),
+        result = registered => result.map_err(|_| Failure::new("tunnel-exited", "public tunnel exited before connecting")),
+    };
+    match acquired {
+        Ok(origin) => {
+            tunnel.origin = origin;
+            Ok(tunnel)
+        }
+        Err(mut error) => {
+            // The child that exited before it connected says with what status.
+            let ended = tunnel.close().await;
+            error.ended.status = ended.status;
+            error.ended.progress = ended.progress;
+            Err(error)
+        }
+    }
+}
+
+async fn supervise(
+    child: &mut Child,
+    stdout: impl AsyncRead + Unpin,
+    stderr: impl AsyncRead + Unpin,
+    ready: oneshot::Sender<String>,
+    mut stopped: oneshot::Receiver<()>,
+) -> Result<Ended> {
+    let (mut stdout, mut stderr) = (BufReader::new(stdout), BufReader::new(stderr));
+    // The other pipe winning select must not discard a partly read line.
+    let (mut stdout_line, mut stderr_line) = (Vec::new(), Vec::new());
+    let (mut stdout_closed, mut stderr_closed) = (false, false);
+    let mut ready = Some(ready);
+    let mut origin = None;
+    let mut registered = false;
+    let mut progress = Progress::NotObserved;
+    let mut exited = None;
+    let drain = tokio::time::sleep(EXIT_OUTPUT_GRACE);
+    tokio::pin!(drain);
+    loop {
+        // A published link ends immediately. Before registration, collect the final CLI error.
+        if exited.is_some() && (ready.is_none() || (stdout_closed && stderr_closed)) {
+            break;
+        }
+        let line = tokio::select! {
+            _ = &mut stopped => break,
+            _ = &mut drain, if exited.is_some() => break,
+            status = child.wait(), if exited.is_none() => {
+                exited = Some(status?);
+                drain.as_mut().reset(Instant::now() + EXIT_OUTPUT_GRACE);
+                None
+            },
+            line = log_line(&mut stdout, &mut stdout_line), if !stdout_closed => {
+                let line = line?;
+                stdout_closed = line.is_none();
+                line
+            },
+            line = log_line(&mut stderr, &mut stderr_line), if !stderr_closed => {
+                let line = line?;
+                stderr_closed = line.is_none();
+                line
+            },
+        };
+        if let Some(line) = line.filter(|_| ready.is_some()) {
+            let entry = serde_json::from_str::<serde_json::Value>(&line).ok();
+            let message = entry
+                .as_ref()
+                .and_then(|entry| entry.get("message"))
+                .and_then(|message| message.as_str())
+                .unwrap_or(&line);
+            if origin.is_none() {
+                origin = quick_origin(message);
+            }
+            registered |= message.contains("Registered tunnel connection");
+            if registered {
+                progress = Progress::EdgeRegistered;
+            } else if origin.is_some() {
+                progress = Progress::AwaitingEdgeRegistration;
+            } else if let Some(observed) = Progress::allocation(message) {
+                progress = observed;
+            }
+            // Dependency output is consumed, not forwarded: it may include
+            // credentials and private path identifiers as structured fields.
+        }
+        if exited.is_none() && registered && origin.is_some() && ready.is_some() {
+            if child.try_wait()?.is_some() {
+                // Let the wait arm record the exit and start its bounded output drain.
+                continue;
+            }
+            let _ = ready.take().unwrap().send(origin.take().unwrap());
+        }
+    }
+    Ok(Ended {
+        reason: if exited.is_some() { "tunnel-exited" } else { "tunnel-stopped" },
+        status: exited.and_then(|status| status.code()),
+        progress,
+    })
+}
+
+async fn log_line(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> Result<Option<String>> {
+    loop {
+        let buffer = reader.fill_buf().await?;
+        if buffer.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(
+                    String::from_utf8_lossy(&std::mem::take(line)).into_owned(),
+                ))
+            };
+        }
+        let end = buffer
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|end| end + 1);
+        let length = end.unwrap_or(buffer.len());
+        if line.len() + length > MAX_LOG_LINE {
+            bail!("public tunnel output line exceeds limit");
+        }
+        line.extend_from_slice(&buffer[..length]);
+        reader.consume(length);
+        if end.is_some() {
+            return Ok(Some(
+                String::from_utf8_lossy(&std::mem::take(line)).into_owned(),
+            ));
+        }
+    }
+}
+
+fn quick_origin(message: &str) -> Option<String> {
+    message.split_ascii_whitespace().find_map(quick_tunnel_origin)
+}
+
+pub(super) fn quick_tunnel_origin(address: &str) -> Option<String> {
+    let url = Url::parse(address).ok()?;
+    let label = url.host_str()?.strip_suffix(".trycloudflare.com")?;
+    if url.scheme() != "https"
+        || label.is_empty()
+        || !label
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+struct TemporaryConfig(PathBuf);
+impl TemporaryConfig {
+    fn new() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("piik-quick-tunnel-{}.yml", Uuid::new_v4()));
+        let config = Self(path);
+        std::fs::write(&config.0, "metrics: 127.0.0.1:0\n")
+            .context("public tunnel configuration could not be created")?;
+        Ok(config)
+    }
+}
+impl Drop for TemporaryConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A child that behaves as the tunnel program does toward its owner, and touches no network: it
+/// prints the address it finds in a file and a registered connection, then lives until told to end.
+#[cfg(test)]
+pub(super) mod stand_in {
+    use std::path::{Path, PathBuf};
+
+    #[cfg(windows)]
+    const NAME: &str = "tunnel.cmd";
+    #[cfg(windows)]
+    const SCRIPT: &str = "@echo off\r\n\
+        echo start>>\"%~dp0starts.txt\"\r\n\
+        :registration\r\n\
+        if not exist \"%~dp0hold.txt\" goto publish\r\n\
+        waitfor /t 1 piik-tunnel-stand-in >nul 2>nul\r\n\
+        goto registration\r\n\
+        :publish\r\n\
+        set /p origin=<\"%~dp0origin.txt\"\r\n\
+        echo {\"message\":\"%origin%\"}\r\n\
+        echo {\"message\":\"Registered tunnel connection\"}\r\n\
+        :wait\r\n\
+        if exist \"%~dp0end.txt\" goto end\r\n\
+        waitfor /t 1 piik-tunnel-stand-in >nul 2>nul\r\n\
+        goto wait\r\n\
+        :end\r\n\
+        del \"%~dp0end.txt\"\r\n\
+        exit /b 3\r\n";
+    #[cfg(not(windows))]
+    const NAME: &str = "tunnel.sh";
+    #[cfg(not(windows))]
+    const SCRIPT: &str = "#!/bin/sh\n\
+        dir=$(dirname \"$0\")\n\
+        echo start >> \"$dir/starts.txt\"\n\
+        while [ -e \"$dir/hold.txt\" ]; do sleep 0.05; done\n\
+        printf '{\"message\":\"%s\"}\\n{\"message\":\"Registered tunnel connection\"}\\n' \"$(cat \"$dir/origin.txt\")\"\n\
+        while [ ! -e \"$dir/end.txt\" ]; do sleep 0.05; done\n\
+        rm \"$dir/end.txt\"\n\
+        exit 3\n";
+
+    /// Where the program is, or will be once it is created.
+    pub fn path(directory: &Path) -> PathBuf {
+        directory.join(NAME)
+    }
+
+    /// The program, in a directory of its own, with the address its next start will print.
+    pub fn create(directory: &Path, label: &str) -> PathBuf {
+        let program = path(directory);
+        std::fs::write(&program, SCRIPT).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        next(directory, label);
+        program
+    }
+
+    pub fn origin(label: &str) -> String {
+        format!("https://{label}.trycloudflare.com")
+    }
+
+    pub async fn wait_for_start(directory: &Path) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !directory.join("starts.txt").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("provider was launched");
+    }
+
+    /// The address the next start prints.
+    pub fn next(directory: &Path, label: &str) {
+        std::fs::write(directory.join("origin.txt"), origin(label)).unwrap();
+    }
+
+    /// The running child exits by itself, as a carrier that is lost does.
+    pub fn end(directory: &Path) {
+        std::fs::write(directory.join("end.txt"), "").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::time::timeout;
+
+    const LOCAL: &str = "http://127.0.0.1:8790";
+
+    /// A probe that answers no this many times and yes after, and counts what it was asked.
+    fn probe(refusals: usize) -> (Probe, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        (Arc::new(move |_| {
+            let reached = count.fetch_add(1, Ordering::SeqCst) >= refusals;
+            Box::pin(async move { reached })
+        }), asked)
+    }
+
+    async fn next(link: &mut Link) -> Address {
+        timeout(Duration::from_secs(20), link.changed()).await.expect("the address changes")
+    }
+
+    fn link_with(program: PathBuf, probe: Probe, patience: Duration) -> Link {
+        Link {
+            executable: program,
+            local_origin: LOCAL.into(),
+            probe,
+            patience,
+            carrier: Carrier::Unavailable(Ended::of("tunnel-stopped")),
+        }
+    }
+
+    fn published(label: &str, reachable: bool) -> Address {
+        Address::Published { origin: stand_in::origin(label), reachable }
+    }
+
+    #[tokio::test]
+    async fn an_early_exit_keeps_only_the_provider_status_and_drain_is_cancellable() {
+        use tokio::io::AsyncWriteExt;
+
+        for (drain, cancel) in [(true, false), (false, true), (false, false)] {
+            #[cfg(windows)]
+            let mut child = Command::new("cmd.exe").args(["/d", "/c", "exit 1"]).spawn().unwrap();
+            #[cfg(unix)]
+            let mut child = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();
+            assert_eq!(child.wait().await.unwrap().code(), Some(1));
+            let (mut writer, pipe) = tokio::io::duplex(1024);
+            let (ready, _registered) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel();
+            let mut owner = tokio::spawn(async move {
+                supervise(&mut child, tokio::io::empty(), pipe, ready, stopped).await.unwrap()
+            });
+            tokio::task::yield_now().await;
+            if drain {
+                writer.write_all(b"quick tunnel provisioning failed with status 429: private-provider-text").await.unwrap();
+                drop(writer);
+                let ended = owner.await.unwrap();
+                assert_eq!(ended.status, Some(1));
+                assert_eq!(ended.progress, Progress::AllocationHttpStatus(429));
+            } else {
+                assert!(timeout(Duration::from_millis(20), &mut owner).await.is_err());
+                if cancel {
+                    stop.send(()).unwrap();
+                }
+                let ended = timeout(EXIT_OUTPUT_GRACE + Duration::from_secs(1), owner)
+                    .await.expect("an inherited pipe cannot hold the owner").unwrap();
+                assert_eq!(ended.status, Some(1));
+            }
+        }
+        assert_eq!(Progress::allocation("failed to request quick Tunnel: Post <private>"), Some(Progress::AddressRequestFailed));
+        assert_eq!(Progress::allocation("failed to unmarshal quick Tunnel: <private>"), Some(Progress::AddressResponseInvalid));
+        assert_eq!(Progress::allocation("unrecognized private output"), None);
+    }
+
+    #[tokio::test]
+    async fn a_provider_rejection_reaches_the_existing_report_without_its_message() {
+        use std::io::Read;
+
+        let directory = tempfile::tempdir().unwrap();
+        let program = stand_in::create(directory.path(), "refused-address");
+        #[cfg(windows)]
+        let script = "@echo off\r\necho quick tunnel provisioning failed with status 429: opaque-mock-content 1>&2\r\nexit /b 1\r\n";
+        #[cfg(unix)]
+        let script = "#!/bin/sh\nprintf '%s\\n' 'quick tunnel provisioning failed with status 429: opaque-mock-content' >&2\nexit 1\n";
+        std::fs::write(&program, script).unwrap();
+        piik_channel_native::diagnostics::install().unwrap();
+        let (probe, asked) = probe(0);
+        let mut link = Link::acquiring(program, LOCAL.into(), probe);
+        let Address::Unavailable(ended) = next(&mut link).await else { panic!("expected the terminal failure") };
+        assert_eq!(ended.status, Some(1));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert!(timeout(Duration::from_millis(100), link.changed()).await.is_err(), "rejection does not start another request");
+        let mut output = std::io::Cursor::new(Vec::new());
+        piik_channel_native::diagnostics::snapshot().write_archive(&mut output, "test", "test", "test", None).unwrap();
+        let mut zip = zip::ZipArchive::new(output).unwrap();
+        let mut events = String::new();
+        zip.by_name("events.ndjson").unwrap().read_to_string(&mut events).unwrap();
+        assert!(events.contains("AllocationHttpStatus(429)"));
+        assert!(!events.contains("opaque-mock-content"));
+    }
+
+    #[tokio::test]
+    async fn a_lost_address_stays_lost_until_its_person_asks() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = stand_in::create(directory.path(), "first-address");
+        let (probe, asked) = probe(0);
+        let mut link = Link::acquiring(program, LOCAL.into(), probe);
+        assert_eq!(link.address(), Address::Acquiring);
+        assert_eq!(next(&mut link).await, published("first-address", true));
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the name is asked before it is given out");
+
+        // Lost: the status the child left with is kept, and nothing is acquired unasked.
+        stand_in::next(directory.path(), "second-address");
+        stand_in::end(directory.path());
+        assert_eq!(next(&mut link).await, Address::Unavailable(Ended { reason: "tunnel-exited", status: Some(3), progress: Progress::EdgeRegistered }));
+        assert!(timeout(Duration::from_millis(300), link.changed()).await.is_err());
+
+        // Asked: one acquisition, however often it is asked meanwhile.
+        assert_eq!(link.replace().await, Address::Acquiring);
+        assert_eq!(link.replace().await, Address::Acquiring);
+        assert_eq!(next(&mut link).await, published("second-address", true));
+
+        // Asked while it works: the working carrier ends first, so two never run for one site.
+        stand_in::next(directory.path(), "third-address");
+        assert_eq!(link.replace().await, Address::Acquiring);
+        assert_eq!(next(&mut link).await, published("third-address", true));
+        link.close().await;
+    }
+
+    #[tokio::test]
+    async fn registration_can_finish_after_the_former_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let hold = directory.path().join("hold.txt");
+        std::fs::write(&hold, "").unwrap();
+        let program = stand_in::create(directory.path(), "late-address");
+        let (probe, asked) = probe(0);
+        let mut link = Link::acquiring(program, LOCAL.into(), probe);
+        stand_in::wait_for_start(directory.path()).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(hold).unwrap();
+        assert_eq!(next(&mut link).await, published("late-address", true));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read_to_string(directory.path().join("starts.txt")).unwrap().lines().count(), 1);
+        link.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_name_is_asked_until_it_answers_and_given_out_as_silent_when_it_does_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = stand_in::create(directory.path(), "slow-name");
+        // It answers on the third asking, as a name still spreading does.
+        let (answers_late, asked) = probe(2);
+        let mut link = Link::acquiring(program.clone(), LOCAL.into(), answers_late);
+        assert_eq!(next(&mut link).await, published("slow-name", true));
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        link.close().await;
+
+        // A hung health check ends with its own window. The registered carrier stays alive.
+        let first_check = Arc::new(std::sync::OnceLock::new());
+        let started = first_check.clone();
+        let silent: Probe = Arc::new(move |_| {
+            started.get_or_init(Instant::now);
+            Box::pin(std::future::pending())
+        });
+        let patience = Duration::from_secs(6);
+        let mut link = link_with(program, silent, patience);
+        assert_eq!(link.replace().await, Address::Acquiring);
+        assert_eq!(next(&mut link).await, published("slow-name", false));
+        assert!(first_check.get().expect("health probe ran").elapsed() < patience + PROBE_INTERVAL, "the health check is bounded");
+        // A later check that finds it answering is taken, and one about another name is not.
+        assert_eq!(link.checked(&stand_in::origin("other-name"), true), published("slow-name", false));
+        assert_eq!(link.checked(&stand_in::origin("slow-name"), true), published("slow-name", true));
+        link.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ends_while_its_name_is_asked_gives_out_no_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = stand_in::create(directory.path(), "short-lived");
+        let (never, asked) = probe(usize::MAX);
+        let mut link = link_with(program, never, HEALTH_CHECK_WINDOW);
+        assert_eq!(link.replace().await, Address::Acquiring);
+        // Registered, and its name being asked.
+        timeout(Duration::from_secs(20), async {
+            while asked.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the name is asked");
+        stand_in::end(directory.path());
+        assert_eq!(next(&mut link).await, Address::Unavailable(Ended { reason: "tunnel-exited", status: Some(3), progress: Progress::EdgeRegistered }));
+        link.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_program_that_cannot_start_leaves_no_address_and_its_class() {
+        let directory = tempfile::tempdir().unwrap();
+        let (probe, asked) = probe(0);
+        let mut link = Link::acquiring(directory.path().join("missing"), LOCAL.into(), probe);
+        assert_eq!(next(&mut link).await, Address::Unavailable(Ended::of("tunnel-unavailable")));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        link.close().await;
+    }
+}

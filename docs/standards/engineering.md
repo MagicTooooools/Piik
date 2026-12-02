@@ -1,0 +1,381 @@
+# Engineering And Interface Boundaries
+
+This file owns module responsibilities, interface discipline and the shared
+coding and test rules for Browser, App and Server work. It holds no second
+copy of the product contracts or the wire fields.
+
+## Repository Layout
+
+Keep conventional project entry points and tool-discovered configuration at the
+root. Scope-specific configuration belongs with its owner: `src/tsconfig.json`
+checks the Browser, `scripts/tsconfig.json` checks tooling/tests, and root
+`tsconfig.json` connects them. Cargo manifests and locks stay with each Rust crate.
+The [Module Map](#module-map) owns the source modules under `src/`, `prototype/`
+and `mobile/`.
+
+| Location | What belongs here |
+| --- | --- |
+| Root README, contribution and agent files | Project introduction and shared working constraints; detailed documents live in `docs/` |
+| Root npm manifests, Vite/Vitest config, `index.html` | Shared Browser build/test startup; root `LICENSE` is authoritative |
+| `public/` | Static assets shipped with the Browser application |
+| Root `.go-version` | Build toolchain of the independent tunnel helper in `mobile/cloudflared` |
+| `cmd/piik-app` | Retained App guides and shared icon/Windows resource inputs |
+| `native/third_party` | Retained upstream source provenance and licenses used by Rust capture |
+| `site/` | Independently published introduction, film and reader documentation |
+| `scripts/` | Development checks, shared builds, probes and release packaging/publishing tools |
+| `tests/` | TypeScript/tooling tests and retained Browser fixtures; Rust tests stay with their crates |
+| `deploy/` | Operator scripts and container, proxy, service and certificate templates |
+| `docs/`, `licenses/` | Documentation owners, dependency notices and pinned source attribution |
+| `.github/`, `.githooks/`, `.agents/`, `.codex/` | Platform automation and scoped agent/tool integration |
+| `build/`, Cargo `target/`, generated WASM `pkg/`, `node_modules/`, `coverage/` | Ignored output and dependencies; never current product truth |
+
+`site/` introduces Piik; the shared Web bundle is Piik's interactive application.
+Node, Vite and WASM tools prepare assets; deployed App/Server runtimes serve their
+sibling `web/` tree without Node.
+
+## Module Map
+
+| Owner | Responsibility and dependency boundary |
+| --- | --- |
+| `prototype/channel-core` | Domain admission, room authority, conversation/history, activity/publication plans, transport leases, wire, storage, routing and file rules; no Browser/Native/Server adapter dependency |
+| `prototype/channel-browser/src` | WASM calls, IndexedDB transactions and participant-owned file storage |
+| `src/client/channel` | Browser session, peer carrier, media, room hosting, conversation, voice, files and attended input over core-owned plans |
+| `prototype/channel-native/src/session.rs`, `hosted_room.rs` | Authenticated Native participant, SQLite-backed rooms and admitted peer resources |
+| `prototype/channel-native/src/peer.rs`, `media` | RTC connections, encoded media forwarding and demand; the media library owns network adaptation |
+| `prototype/channel-native/src/capture`, `input` | Platform capture/encoder lifetimes and consent-scoped input; App-selected operations retire with their control/page owner |
+| `prototype/channel-mpd` | Pure source-manifest inspection and selected DASH resources; no transport or page authority |
+| `prototype/channel-server/src/domain.rs` | Domain HTTP/WebSocket admission; persists Core-requested identity/directory checkpoints before delivering their effects |
+| `prototype/channel-server/src/lib.rs` | Explicit Server-owned Native hosting and service shutdown |
+| `prototype/channel-server/src/app*.rs` | Local approval, site namespaces, App-owned domains, launcher and public-link lifetime |
+| `prototype/channel-server/src/web.rs` | Shared static delivery, document cache policy and network entries; build-time compression belongs to `scripts/build-channel-web.mjs` |
+| `src/client/components`, `locales`, `ui`, `src/shared`, shared media/control helpers | Product controls, presentation and localized copy reused by App, Server and previews |
+| `prototype/channel-android`, `mobile/android` | JNI runtime and Android permission/service ownership; reuse Native capture and shared App composition |
+| `mobile/cloudflared` | Overlay against its separately pinned upstream Go module; no Piik business core |
+
+[ADR-0016](../adr/0016-shared-rust-core.md) records the 3.0 framework. The
+[forwarding model](../research/channel-forwarding-plan.md),
+[hosting model](../research/server-hosting-plan.md) and
+[room-data model](../research/channel-storage-and-identity.md) own the behaviour
+built on it, and the [network implementation](../research/channel-network-design.md)
+describes the present runtime.
+Directory names locate responsibilities; they do not require another layer.
+
+### Architecture baseline
+
+The module boundaries above apply to Browser, Native and Server, and follow the
+[canon's shape](../canon.md#shape). Room grants select the eligible subgraph
+for each activity. Platform adapters execute Core's plans and own their local
+resources. Views, dialogs and layouts derive from these facts without owning
+the underlying activities.
+
+A failed request or resource retires within its owner; a failed mandatory root
+service ends its containing runtime after its dependants stop. Add an extension
+at the existing operation boundary when a concrete feature requires it.
+[Supervision and dependency order](https://www.erlang.org/doc/system/sup_princ.html)
+
+The website and public Demo are optional entry points, not runtime dependencies
+of App or self-hosted rooms. Ship the shared Web assets with the binaries.
+Keep optional help/download reachability checks outside room startup,
+authorization and media lifecycles.
+
+## Contract Map
+
+| Boundary | Schema/validation owners |
+| --- | --- |
+| Domain admission and signaling | Core `wire.rs` and `wire_images.rs`, Browser `src/client/channel/protocol.ts`; I/O dispatch in `prototype/channel-server/src/domain.rs` |
+| Room commands, confirmations and history | Core `host.rs`, `conversation.rs`, `history.rs` and storage adapters; Browser/Native deliver replies after the owned transaction commits |
+| Browser/App discovery and approval | `src/client/channel/app-link.ts`, shared discovery/picker schemas, Server `app.rs` and `app_sites.rs` |
+| Encoded capture/media | Native `capture`, `media` and `peer.rs`; platform producers retain their source clock and resource ownership |
+| Attended input | Core `input.rs`, Browser `channel/input.ts` and Native `input`; consent follows the current publication/page lease |
+| File and shared-media bytes | Core `attachment.rs`/`byte_delivery.rs`, Browser `byte-delivery.ts` with attachment/watch consumers, and Native `byte_delivery.rs` |
+| Configuration and persistence | Rust startup/App composition and Core storage owners; runtime setup in the [Server/App guide](../../prototype/channel-server/README.md) |
+| Release/update metadata | Existing packaging scripts and Rust `release.rs`; identity/compatibility in [versioning](./versioning.md) and operations in [deployment](../deployment.md) |
+
+The published 2.x [Browser wire fixture](https://github.com/TNTcraftHIM/Piik/blob/f2f9d27db66565f9234c16d46ddd10f4d143cc16/tests/fixtures/wire-samples.json) stays on its maintenance line.
+It does not define the 3.0 domain, room, Native or capture interfaces. Change the
+actual producer, consumer and relevant existing check together; do not create
+another handwritten field list, DTO hierarchy or schema generator without a
+demonstrated reduction in ownership or drift.
+
+Keep UI presets, requested values, runtime capabilities, observations and hard
+resource limits distinct. Limits follow the [canon](../canon.md#how-it-is-built):
+identify the external requirement or demonstrated failure and its owner.
+An inherited constant, menu value or reference implementation's tuning does not
+establish that requirement. Do not turn such values into wire-reader refusals.
+Validate representation at the interface, then supported operations at their
+owner before allocating or changing live state. An unsupported setting should
+use the existing operation rejection, without retiring an otherwise valid session.
+
+Shared wire limits belong to their Core modules. Web consumers import the
+checked mirror in `src/shared/core-limits.ts`; the WASM export checks its full
+set of values and units against Core.
+
+Intersect peer capabilities with local support and budgets. Resource allocation
+still requires authorization. Detect optional platform support from actual
+operation results. Keep API availability, permission and successful execution
+distinct. Use runtime version as diagnostic context.
+
+Preserve valid observations when an optional metric is unavailable. A missing
+measurement stays unknown. Use measurement bounds independent of settings or
+budgets, and accumulate only from a baseline for the same resource generation.
+Do not clamp observations into invented facts.
+
+A producer's valid aggregate output fits its consumer, including serialization
+overhead. [Extending interfaces](./versioning.md#extending-interfaces) owns how
+released readers handle unfamiliar values and capabilities.
+
+## Runtime Lifecycles
+
+Read each runtime as acquisition, the authoritative commit that makes its work
+visible, and the retirement that ends it. A deadline is evaluated in the clock
+domain that created it: a room writer's local message timestamp does not
+advance channel-owned routing deadlines.
+
+| Runtime | Acquire | Commit | Retire |
+| --- | --- | --- | --- |
+| Browser domain session | `channel/session.ts` opens the authenticated domain connection | current welcome/session and room bindings | page or admitted-session retirement ends that session's personal activities and peer resources |
+| Browser room host | the Browser adapter opens IndexedDB and claims the room binding | Core-prepared confirmation/history after transaction commit | page/binding retirement releases hosting; another binding cannot be overwritten by stale work |
+| Native room host | Native opens the admitted SQLite-backed room | durable Core transaction before confirmed reply | room/session/process retirement closes resources while retaining saved room data |
+| Screen/camera publication | the selecting page acquires capture and publication leases | current source, plan and decoded-delivery proof | stop/replacement/page loss retires its captures and affected media/input leases |
+| Room voice | Browser capture and explicit room participation | current voice publication and playback ownership | leave/page retirement releases the relevant voice resources; a floating tool's closure does not leave voice |
+| Floating room tool | `ChannelRoomTool` presents existing conversation/couch/voice controls | current window/document owns presentation | closure returns the tool to the page; session retirement closes its detached surface |
+| App hosting and capture | App service admits a site and starts Native hosting; the page separately selects capture | exact approved origin, room namespace and page capture lease | App shutdown ends its hosts; page loss stops its own captures without ending independent App hosting |
+| Android runtime | service starts the Rust App through JNI; system consent supplies capture capability | current runtime and original pending permission/capture request | Stop/service retirement closes that runtime; Activity navigation does not replace it |
+| Native physical peer | admitted transport lease creates RTC/socket/media resources | current physical pair and library-owned connection state | lease replacement or shutdown retires only those resources |
+
+## Source Index
+
+Entry points by kind of change. Routing and NAT policy follow the
+[channel/network model](../research/channel-network-design.md),
+visual rules the [visual language](./visual-language.md), and website behavior and publication
+the [introduction design](./public-introduction.md) and the [website runbook](../operations/website.md).
+
+| Change | Start at |
+| --- | --- |
+| Room UI, share/watch workflow and page lifecycle | [ChannelPage](../../src/client/pages/ChannelPage.tsx), [Browser session](../../src/client/channel/session.ts), [room Stage](../../src/client/channel/stage.ts) for source selection and screen-quality edits |
+| Browser peer/media, playback proof and quality | [Channel media](../../src/client/channel/media.ts), [transport](../../src/client/channel/transport.ts), [decoded-frame proof](../../src/client/media/decoded-frame-proof.ts), [shared capture profiles](../../src/client/media/quality.ts) |
+| Domain admission, room authority and route plans | [Core](../../prototype/channel-core/src), [Domain I/O](../../prototype/channel-server/src/domain.rs) |
+| Confirmed conversation, history and storage | [Core host](../../prototype/channel-core/src/host.rs), [Browser room adapter](../../prototype/channel-browser/src/room-host.ts), [Native hosted room](../../prototype/channel-native/src/hosted_room.rs), [Browser room history](../../src/client/channel/room-history.ts) and its [window rules](../../src/client/channel/message-history.ts) |
+| Binding-scoped interaction subscriptions | [Room reader](../../src/client/channel/room-reader.ts) owns admission and retirement; [interaction session](../../src/client/lib/room-interactions.ts) owns pending reactions and effects |
+| Files and selected copies | [Core delivery](../../prototype/channel-core/src/byte_delivery.rs), [Browser attachments](../../src/client/channel/attachments.ts), [Native delivery](../../prototype/channel-native/src/byte_delivery.rs) |
+| App discovery, approval and hosting | [Browser App link](../../src/client/channel/app-link.ts), [App composition](../../prototype/channel-server/src/app.rs), [site namespaces](../../prototype/channel-server/src/app_sites.rs), [local domain](../../prototype/channel-server/src/app_domain.rs) |
+| Native RTC/media and gateway mapping | [Native peer](../../prototype/channel-native/src/peer.rs), [mapping](../../prototype/channel-native/src/peer/mapping.rs), [media](../../prototype/channel-native/src/media.rs), [dependency provenance](../../prototype/channel-native/README.md#rtc-dependency) |
+| Platform source capture and encoding | [Rust capture](../../prototype/channel-native/src/capture), [upstream provenance](../../native/third_party) |
+| Attended input and committed-route forwarding | [Core input](../../prototype/channel-core/src/input.rs), [Browser input](../../src/client/channel/input.ts), [Native executor](../../prototype/channel-native/src/input) |
+| Android App and platform lifecycle | [Android guide](../../mobile/README.md), [JNI](../../prototype/channel-android), [Native capture](../../prototype/channel-native/src/capture/android), [system shell](../../mobile/android/app/src/main) |
+| Voice, room tool and detached presentation | [Channel components](../../src/client/channel/components), [panel window](../../src/client/ui/panel-window.ts) |
+| Shared UI, copy and previews | [components](../../src/client/components), [locales](../../src/client/locales), [UI primitives](../../src/client/ui), [catalogue](../../src/client/pages/TooltipPreviewPage.tsx) |
+| Web build, compression and delivery | [shared builder](../../scripts/build-channel-web.mjs), [Rust static service](../../prototype/channel-server/src/web.rs), [frontend entry](../../src/client/main.tsx) |
+| Configuration, updates and packaging | [Server/App guide](../../prototype/channel-server/README.md), [Rust release checks](../../prototype/channel-server/src/release.rs), [deployment](../deployment.md) |
+| Independent Android tunnel helper | [Cloudflared owner](../../mobile/cloudflared/README.md), [builder](../../scripts/build-android.mjs) |
+| Public website, film and guides | [site](../../site), [website builder](../../scripts/build-website.mjs), [documentation ownership](./documentation.md) |
+
+## Failure Boundaries
+
+Use the operation's existing outcome for cancellation, invalid input and
+denial. When an error prevents completion, stop the affected operation and
+report it to the waiting owner. Reuse recovery whenever the required action
+is the same. [Error-handling philosophy](https://erlang.org/download/armstrong_thesis_2003.pdf)
+
+Before adding a retry, timeout, queue or fallback, identify the concrete
+failure the existing owner cannot resolve. Consider trust, authority, privacy,
+irreversible effects, unresolved callers and demonstrated resource or user
+impact. Put necessary recovery at the owner that can repeat the operation safely
+and bound its work. [End-to-end argument](https://web.mit.edu/Saltzer/www/publications/endtoend/endtoend.pdf)
+
+Exercise optional paths directly when ordinary success could conceal their
+failure. Keep the result and reason in the owning operation's report.
+[RFC 9170, sections 2.2 and 4.4](https://www.rfc-editor.org/rfc/rfc9170.html#section-2.2)
+
+## Implementation Rules
+
+- Prefer cohesive, maintained dependencies for substantial protocol and
+  platform work; keep narrow, stable logic local when integration and patch
+  maintenance cost more than owning it. Compare total responsibility, not
+  dependency count.
+  Extract a complete responsibility for its real consumers, keeping
+  resource acquisition, replacement and retirement together. File size alone
+  does not justify wrappers, a generic manager or a framework.
+  Remove superseded paths in the same change; retain no unused legacy copy.
+  A platform adapter can be justified with one implementation; judge its boundary
+  and consumers before removing it.
+- Before adding a platform, page, event-order or incident-specific case, check
+  whether the shared model or boundary should change so the behavior follows
+  for all its consumers, as the [canon](../canon.md#how-it-is-built) prefers.
+  Keep branches for real differences in authority, semantics, lifecycle or platform
+  capability. Fewer `if` statements are not a goal in themselves: do not conceal
+  exceptions in flags or tables, invent a generic manager, or weaken necessary
+  validation merely to reduce the visible branch count.
+- Give policy values, timing and thresholds a named owner, explicit units and a
+  single source in configuration, constants, tokens or derived values. Establish
+  the policy's purpose and evidence before retaining its value: a name or previous
+  use is not justification. Prefer an existing protocol or library owner and
+  observed progress over an independent timer. A deadline belongs to the operation
+  it limits, with explicit start, completion and cancellation boundaries; waiting
+  for a prerequisite must not imply that operation failed. Keep different meanings
+  separate even when their numbers match; straightforward local arithmetic needs
+  no ceremonial constants. Follow
+  [ES.45](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#Res-magic).
+- Keep simple logic at its call site. Extract a helper for actual reuse, a
+  substantial boundary, or a distinct concept whose name makes the caller clearer.
+  In longer orchestration, keep the main flow readable and move substantial
+  validation and supporting details into nearby helpers. Prefer meaningful
+  boundaries over many single-use wrappers or arbitrary function-size limits.
+- Review dependency direction for source/type imports as well as runtime
+  imports. Shared types belong to a common owner. A type-only cycle is an
+  ownership concern; it does not by itself establish a runtime or performance
+  defect.
+- Separate permission, capability, connection readiness, saved preferences,
+  requested settings, applied settings and observation. Derive presentation
+  from facts; do not synchronize parallel booleans or let a cached failure
+  outlive its evidence.
+- Separate protocol rejection and ordinary operation rejection from an unusable
+  resource instance; a teardown that is already satisfied succeeds.
+  Retire a broken instance at its existing lifetime owner; recreate it only from
+  current authorized intent and committed state. Keep one recovery policy at
+  that boundary, bounded as in
+  [OTP supervision](https://www.erlang.org/doc/system/sup_princ.html).
+  Recreating resources does not replay user commands or renew expired
+  authority. Failure of an independently owned resource does not retire
+  healthy siblings.
+- A lifetime is anything acquired and later retired: a connection, binding,
+  capture, player, lease, task or pending operation. Its one owner holds the
+  resources and retires them once.
+- Identity is the instance, not a reusable logical ID. Where an instance can
+  be replaced while its work is pending, the final serialized write checks that
+  identity, for failures as well as results, so stale work does not overwrite
+  the replacement; a readiness commit also needs the resource's current state.
+  Cancellation, failure, missing observation and success keep distinct
+  meanings, and a later cancellation does not erase a failure its owner
+  already accepted.
+- A parent observes its children. Whoever spawns a task or process learns of its
+  exit by any cause, including a panic, without relying on the child to report
+  it. A mandatory child's exit ends the parent. An optional child's exit, or a
+  consumer's failure to attach, retires only itself. Use a drop guard for
+  unconditional synchronous release; own asynchronous shutdown until it completes.
+- Retirement is ordered. Dependants retire first, so a transport
+  needed for shutdown outlives the stop request. Replacing an exclusive resource
+  awaits its predecessor's retirement, shared by repeated callers; a shared
+  lease is released only after its replacement is confirmed. Blocking retirement
+  runs outside the owner's state lock. Cancel owned waits when a retired
+  dependency can stay pending. Keep optional actions off the lifecycle path.
+  A release failure must not skip independent owned cleanup; return the error
+  after that cleanup settles. Skipped queued work still settles its caller
+  through the operation's existing completion owner.
+- Construction is acquisition. On failure release what it created and report
+  through the operation's owner, which keeps its identity. Initialize
+  callback-visible state before registering; constructors can start background
+  work before returning.
+- Keep decisions separate from effects. Respect documented lock ordering and
+  revalidate after unlocked work. Local native capability never grants room
+  authority; the shared core retains that responsibility.
+  Injected callbacks still execute in their caller's context: a synchronous
+  authority hook does not block on I/O or release the caller's lock. Schedule
+  slow work at an explicit, owned effect boundary that stays cancellable and
+  keeps control responsive.
+- Validate and normalize unknown input once at each owning trust boundary,
+  with one shared normalizer for any canonical form that is stored or compared,
+  then pass typed values inward. Do not repeat shape checks already guaranteed by a
+  schema, constructor or internal contract. Authorization and mutable state or
+  resource identity remain checked where they can change.
+  Keep stable domain errors in state and resolve localized copy at presentation.
+  Keep raw exceptions in diagnostics.
+  Where a queue is bounded, a full queue applies backpressure; a valid burst
+  does not become session failure.
+- Deployment configuration describes available services; room preferences
+  request allowed behavior. The server enforces the policy even when a client
+  requests more. The UI retains the same controls and explains locked choices.
+  See [site forwarding](../../prototype/channel-server/README.md#site-forwarding);
+  avoid a second flag with the same job.
+- Comment on non-obvious reasons, constraints and surprising behavior, rather
+  than narrating assignments or control flow. Package comments describe current
+  responsibilities and invariants. Historical
+  migration paths belong in ADR/research unless they explain a surviving constraint.
+- The tree is worked on under Windows, macOS and Linux, so new text files use
+  LF and new filenames use ASCII, with format exceptions in
+  [`.gitattributes`](../../.gitattributes).
+  Scripts use stable executable paths. Resolve build-specific paths from the
+  current build environment to keep artifacts safe to reuse across checkouts.
+  [Cargo build-script environment](https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-build-scripts)
+- Update generated files through their source schema, template or generator and
+  the existing regeneration command; do not patch generated output by hand.
+- Retained tools declare their direct package dependencies. Documented TypeScript
+  tools join the normal type-check entry point; a transitive dependency or a
+  one-off manual check is not an owned toolchain contract.
+  Shipped templates use reserved example values. Checks provision isolated
+  resources or require explicit targets; they must not depend on a maintainer's
+  workstation, private deployment or machine-specific infrastructure names.
+
+## Contextual Consistency
+
+Repeated meaning has one owned contract across code, interaction, wording,
+illustration, diagnostics and documentation. Shared components can still receive
+conflicting caller policies. Locate related producers, consumers and the existing
+[owner](./documentation.md#owners), then make its relevant contract explicit:
+
+- **Meaning and evidence:** the subject, fact or action; who may assert it;
+  its scope and generation; how unknown differs from failure or success.
+- **Context and priority:** where it applies, where it does not, which user
+  action it supports, and which information takes precedence.
+- **Lifetime:** first appearance or acquisition, updates, replacement,
+  cancellation, recovery and retirement; visibility or persistence when relevant.
+- **Representations:** permitted copy, icons, motion and feedback surfaces;
+  truthful runtime/platform adapters; shared implementation and validation owners.
+
+Use the current owner. New shared rules need repeated callers or a public
+contract, a reason, and proportionate evidence. Retire replaced rules and
+consumers together.
+
+Equal wording or appearance does not prove equal semantics. Compare authority,
+subject, scope, evidence, lifetime and intended outcome before merging paths.
+Signaling readiness and visible media, requested and applied settings, and a
+retired operation versus its replacement must remain distinguishable. Runtime
+and layout adaptations may differ while preserving the same contract. Explain
+such differences at their owner; do not hide them in caller-specific flags or
+force different authorities into a universal state manager.
+
+UI control and surface selection belongs to the
+[visual language](./visual-language.md#control-selection), including when tools
+remain attached, float or detach.
+
+These boundaries align with [W3C consistent identification](https://www.w3.org/WAI/WCAG21/Understanding/consistent-identification.html),
+[GOV.UK contribution criteria](https://design-system.service.gov.uk/community/contribution-criteria/)
+and [bounded contexts](https://martinfowler.com/bliki/BoundedContext.html): keep
+repeated functions recognizable, justify shared patterns, and preserve real
+domain distinctions.
+
+## Ablation And Review
+
+Test production implementations through their real construction paths. Replace
+external I/O or platform boundaries only where the focused test needs it; keep
+the behavior under test real instead of copying its algorithm or validator into
+the test. Keep test-only setup and state seeding in the harness, and do not export
+mutable resources solely for tests. Defaults and restoration use the production
+construction path. Keep required consumers and resource handles alive for the
+behavior under test.
+
+UI automation selects controls by accessible role and name within their dialog
+or panel, then verifies the resulting state and data change.
+[User-facing locators](https://playwright.dev/docs/locators#locating-elements)
+
+Trace the real producer, guards and consumer to establish reachability. Test
+the changed boundary with the resources production retains. A regression check
+is added where a traced failure calls for it, and says which: keep it at the
+owning boundary and confirm that it catches the prior behavior.
+[Verification entry points](../../CONTRIBUTING.md#verification-entrypoints)
+
+Judge a change by verified user value against implementation, review, maintenance,
+compatibility, runtime and failure cost. After a material module, remove any
+new state, dependency, branch or abstraction that the accepted behavior does
+not need. A small performance gain does not justify permanent complexity;
+do not reduce viewing quality or requested functionality merely to save lines.
+
+A concrete reduction in duplicated writers, cross-module dependencies or
+repeated edit sites can justify structural refactoring without a reproduced
+runtime failure. Name that gain and its regression risk. A completed audit is
+bounded evidence, not a claim that every current module boundary is optimal.
+
+[LLVM's contribution guidance](https://llvm.org/docs/AIToolPolicy.html)
+emphasizes understanding generated changes before transferring their review cost.
+Judge progress by accepted behavior and maintainable boundaries, not generated
+volume or an agent's confidence.

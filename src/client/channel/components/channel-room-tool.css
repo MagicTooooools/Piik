@@ -1,0 +1,26 @@
+.c3-speaking-overlay { display: grid; grid-template-rows: auto auto minmax(0, 1fr); gap: 6px; padding: 8px; height: 100%; }
+.c3-speaking-overlay-chat { position: relative; min-height: 0; }
+.lr-anchored-card.c3-speaking-overlay-settings { inset: 8px; width: auto; max-height: calc(100dvh - 16px); padding: 10px 12px; }
+.c3-speaking-overlay-settings-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.c3-speaking-overlay-header, .c3-speaking-overlay-people > div { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.c3-speaking-overlay-header { min-height: 28px; }
+.c3-speaking-overlay-header > strong { flex: 1; }
+.c3-speaking-overlay-header > :not(strong), .c3-speaking-overlay .lr-person { flex: none; }
+.c3-speaking-overlay-header > strong, .c3-speaking-overlay-people span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.c3-speaking-overlay-people { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; font-weight: 650; }
+.c3-speaking-overlay .lr-person { width: 24px; height: 30px; }
+.c3-room-tool.is-voice-overlay .lr-floating-body { padding: 0; }
+.c3-room-slot { display: contents; }
+.c3-room-tool-entry { display: flex; align-items: center; justify-content: center; gap: 8px; min-width: 0; max-width: 100%; }
+.c3-room-tool-entry > small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
+.c3-room-tool > .lr-floating-body { min-height: 0; overflow: hidden; }
+.c3-room-tool .c3-room-company { flex: none; width: 100%; max-width: none; padding-block: 4px; border-bottom: 1px solid var(--line); }
+.c3-room-tool .c3-conversation { min-height: 0; padding: 8px 2px; gap: 8px; }
+.c3-room-tool .c3-composer textarea { max-height: calc(3lh + 14px); overflow-y: auto; }
+.c3-room-tool .c3-chat-heading { display: none; }
+.c3-room-tool .c3-message { gap: 8px; }
+.c3-room-tool .c3-room-start:not(.is-empty), .c3-room-tool .c3-room-start-mark, .c3-room-tool .c3-room-start h3 { display: none; }
+.c3-room-tool .c3-room-start.is-empty { padding: 8px; }
+.c3-room-tool .c3-room-start p { margin: 0; }
+.c3-room-tool .c3-voice-entry { padding: 8px 2px 0; gap: 8px; border-top: 1px solid var(--line); }
+.c3-room-tool .c3-voice-entry small { display: none; }

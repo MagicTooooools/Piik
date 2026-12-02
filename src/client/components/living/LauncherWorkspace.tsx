@@ -1,0 +1,80 @@
+import type { ReactNode } from "react";
+import { BrandLockup, BrandMark } from "./BrandMark";
+import { SidebarHeading, SidebarToggle } from "./SidebarHeading";
+import { Btn } from "./primitives";
+import { WelcomeLine } from "./WelcomeLine";
+import { SiteRow } from "./SiteRow";
+import type { SiteBookmark } from "../../lib/site-address";
+import { Glyph } from "../../ui/icons";
+import { useCopy } from "../../ui/copy";
+import "./launcher-workspace.css";
+
+/** Composition only: the launcher retains all navigation, approval and start owners. */
+export function LauncherWorkspace({ bookmarks, bookmarksError, onRetryBookmarks, onOpenBookmark, onManageBookmarks,
+  sidebarId, sidebarOpen, onToggleSidebar, ready, starting = false, invitationForm, localSiteAction, published, footer, children }: {
+  bookmarks?: readonly SiteBookmark[];
+  bookmarksError?: boolean;
+  onRetryBookmarks(): void;
+  onOpenBookmark(site: SiteBookmark): void;
+  onManageBookmarks(origin?: string): void;
+  sidebarId: string;
+  sidebarOpen: boolean;
+  onToggleSidebar(): void;
+  ready: boolean;
+  starting?: boolean;
+  invitationForm: ReactNode;
+  localSiteAction: ReactNode;
+  /** How this device's site was last published, said in place of the first-run hint. */
+  published?: string;
+  footer?: ReactNode;
+  children?: ReactNode;
+}) {
+  const { t } = useCopy();
+  return <div className={`lr-launcher-shell${sidebarOpen ? "" : " is-sidebar-collapsed"}`} data-app-shell>
+    <div className="lr-launcher-identity">
+      <BrandLockup size={30} motion="once" className="lr-launcher-brand" suffix={<small>App</small>} />
+    </div>
+    <div className="lr-launcher-main">
+      <header className="lr-launcher-welcome">
+        <div className="lr-launcher-welcome-mark"><BrandMark size={80} motion="once" /></div>
+        <p className="lr-launcher-eyebrow">{t("client.launcher.eyebrow")}</p>
+        <h1>{t("client.launcher.headlineFirst")}<br />{t("client.launcher.headlineLast")}</h1>
+        <p className="lr-launcher-description">{t("client.launcher.description")}</p>
+        <WelcomeLine />
+      </header>
+      <section className="lr-launcher-join" aria-label={t("client.bookmarks.openInvitation")}>
+        {invitationForm}
+      </section>
+      <section className="lr-launcher-host">
+        <div className="lr-launcher-host-icon"><Glyph name={ready ? "check" : "cast"} size={26} /></div>
+        <div><h2>{t(ready ? "client.launcher.siteReady" : "client.launch.room")}</h2><p>{ready ? t("client.launcher.siteReadyHint") : published ?? t("client.launcher.hostHint")}</p></div>
+        {localSiteAction}
+      </section>
+      {children && <div className="lr-launcher-results">{children}</div>}
+      {footer && <footer className="lr-launcher-footer">{footer}</footer>}
+    </div>
+    <aside className="lr-launcher-sidebar">
+      <SidebarHeading className="lr-launcher-saved-heading">
+        <SidebarToggle title="client.bookmarks.title" controls={sidebarId} expanded={sidebarOpen} onClick={onToggleSidebar} />
+        <h2 className="lr-sidebar-heading-title">{t("client.bookmarks.title")}</h2>
+        {sidebarOpen && window.piikNativeWindow !== "integrated" && <Btn icon="star" quiet size="dense" title="client.launcher.manageSites"
+          onClick={() => onManageBookmarks()} />}
+      </SidebarHeading>
+      <div className="lr-launcher-sidebar-content" id={sidebarId} hidden={!sidebarOpen}>
+        <nav className="lr-launcher-sites" aria-label={t("client.bookmarks.title")}>
+          {bookmarksError ? <div className="lr-launcher-empty"><p role="alert">{t("client.bookmarks.loadFailed")}</p><Btn icon="refresh" quiet size="compact" cap="common.retry" title="common.retry" onClick={onRetryBookmarks} /></div>
+            : bookmarks?.length === 0 ? <p className="lr-launcher-empty">{t("client.sites.empty")}</p>
+            : !bookmarks ? <p className="lr-launcher-empty" role="status">{t("common.loading")}</p> : null}
+          {bookmarks?.map(site => <SiteRow key={site.id} name={site.name} origin={site.origin}
+            onOpen={() => onOpenBookmark(site)} onManage={() => onManageBookmarks(site.origin)} />)}
+        </nav>
+        <div className="lr-launcher-local">
+          <span className="lr-launcher-local-icon"><Glyph name="display" size={20} /></span>
+          <div><strong>{t("client.launcher.thisDevice")}</strong>
+            <small role={starting ? "status" : undefined}>{t(starting ? "client.launch.starting" : ready ? "client.launcher.running" : "client.launcher.ready")}</small></div>
+          {ready && <span className="lr-launcher-live-dot" aria-hidden="true" />}
+        </div>
+      </div>
+    </aside>
+  </div>;
+}

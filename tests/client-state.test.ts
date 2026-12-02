@@ -1,0 +1,1103 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { setCopy } from "../src/client/ui/copy.ts";
+import { clientLaunchURL, takeClientLaunchBootstrap, isClientActivated } from "../src/client/lib/app-launch.ts";
+import {
+  collectConnectionMetrics,
+  collectConnectionMetricsFromReport,
+  createStatsAccumulator,
+} from "../src/client/webrtc/stats.ts";
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  setCopy({ lang: "zh" });
+});
+
+describe("App launch handoff", () => {
+  it("consumes the App launch marker from a server-private fragment", () => {
+    const replaceState = vi.fn();
+    const session = new Map<string, string>();
+    vi.stubGlobal("window", {
+      location: {
+        hash: "#piik-client=1&retained=yes",
+        pathname: "/",
+        search: "?room=6020",
+      },
+      history: { state: null, replaceState },
+      localStorage: {
+        getItem: (key: string) => session.get(key) ?? null,
+        setItem: (key: string, value: string) => session.set(key, value),
+      },
+    });
+
+    expect(takeClientLaunchBootstrap()).toBeNull();
+    expect(isClientActivated()).toBe(true);
+    expect(replaceState).toHaveBeenCalledWith(
+      null,
+      "",
+      "/?room=6020#retained=yes",
+    );
+
+    window.location.hash = "";
+    expect(takeClientLaunchBootstrap()).toBeNull();
+    expect(isClientActivated()).toBe(true);
+  });
+
+  it.each([
+    { lang: "zh", theme: "light" },
+    { lang: "en", theme: null },
+  ] as const)("carries launcher presentation across origins: %j", (presentation) => {
+    const target = new URL(clientLaunchURL(
+      "https://site.example/?room=9527#piik-client=1&retained=yes",
+      presentation,
+    ));
+    const replaceState = vi.fn();
+    vi.stubGlobal("window", {
+      location: target,
+      history: { state: null, replaceState },
+    });
+
+    expect(target.origin).toBe("https://site.example");
+    expect(takeClientLaunchBootstrap()).toEqual({ ...presentation, explicit: [] });
+    expect(replaceState).toHaveBeenCalledWith(null, "", "/?room=9527#retained=yes");
+  });
+
+  it.each([
+    ["piik-lang=zh&piik-theme=light", null],
+    ["piik-client=1&piik-lang=other&piik-theme=light", { theme: "light", explicit: [] }],
+    ["piik-client=1&piik-lang=zh&piik-theme=light", { lang: "zh", theme: "light", explicit: [] }],
+    ["piik-client=1&piik-lang=zh&piik-theme=other", { lang: "zh", explicit: [] }],
+  ])("ignores invalid preference fields: %s", (fragment, presentation) => {
+    const replaceState = vi.fn();
+    vi.stubGlobal("window", {
+      location: { hash: `#${fragment}`, pathname: "/", search: "" },
+      history: { state: null, replaceState },
+    });
+    expect(takeClientLaunchBootstrap()).toEqual(presentation);
+    expect(replaceState).toHaveBeenCalledWith(null, "", "/");
+  });
+});
+
+describe("WebRTC stats parsing", () => {
+  it("binds media, remote evidence, transport, and pair without guessing", async () => {
+    const entry = (
+      id: string,
+      type: string,
+      values: Record<string, unknown>,
+    ): [string, Record<string, unknown>] => [
+      id,
+      { id, type, timestamp: 2_000, ...values },
+    ];
+    const report = new Map<string, Record<string, unknown>>([
+      entry("transport-a", "transport", {
+        selectedCandidatePairId: "pair-a",
+      }),
+      entry("transport-z", "transport", {
+        selectedCandidatePairId: "pair-z",
+      }),
+      entry("pair-a", "candidate-pair", {
+        transportId: "transport-a",
+        localCandidateId: "local-a",
+        remoteCandidateId: "remote-candidate-a",
+        currentRoundTripTime: 0.02,
+        availableOutgoingBitrate: 2_500_000,
+      }),
+      entry("pair-z", "candidate-pair", {
+        transportId: "transport-z",
+        localCandidateId: "local-z",
+        remoteCandidateId: "remote-candidate-z",
+        currentRoundTripTime: 0.9,
+        availableOutgoingBitrate: 99_000_000,
+      }),
+      entry("local-a", "local-candidate", {
+        candidateType: "host",
+        protocol: "udp",
+        address: "192.0.2.10",
+        port: 50_000,
+      }),
+      entry("remote-candidate-a", "remote-candidate", {
+        candidateType: "srflx",
+        foundation: "1",
+        protocol: "udp",
+        address: "2001:db8::10",
+        port: 50_001,
+      }),
+      entry("local-z", "local-candidate", {
+        candidateType: "relay",
+        protocol: "tcp",
+      }),
+      entry("remote-candidate-z", "remote-candidate", {
+        candidateType: "relay",
+        protocol: "tcp",
+      }),
+      entry("outbound-a", "outbound-rtp", {
+        kind: "video",
+        ssrc: 111,
+        mid: "0",
+        transportId: "transport-a",
+        mediaSourceId: "source-a",
+        remoteId: "remote-inbound-a",
+        codecId: "codec-a",
+        rid: "main",
+        scalabilityMode: "L2T3_KEY",
+        bytesSent: 2_000,
+        framesEncoded: 60,
+        totalEncodeTime: 0.3,
+        encoderImplementation: "ExternalEncoder",
+        powerEfficientEncoder: true,
+      }),
+      entry("outbound-z", "outbound-rtp", {
+        kind: "video",
+        ssrc: 999,
+        transportId: "transport-z",
+        mediaSourceId: "source-z",
+        remoteId: "remote-inbound-z",
+        codecId: "codec-z",
+        bytesSent: 99_000,
+        framesEncoded: 99,
+      }),
+      entry("source-a", "media-source", {
+        kind: "video",
+        trackIdentifier: "capture-track-a",
+        framesPerSecond: 58.5,
+      }),
+      entry("source-z", "media-source", {
+        kind: "video",
+        trackIdentifier: "capture-track-z",
+      }),
+      entry("remote-inbound-a", "remote-inbound-rtp", {
+        kind: "video",
+        packetsLost: 2,
+        jitter: 0.004,
+      }),
+      entry("remote-inbound-z", "remote-inbound-rtp", {
+        kind: "video",
+        packetsLost: 999,
+        jitter: 0.9,
+      }),
+      entry("codec-a", "codec", {
+        transportId: "transport-a",
+        mimeType: "video/H264",
+        sdpFmtpLine:
+          "profile-level-id=42E01F; packetization-mode=1; " +
+          "level-asymmetry-allowed=1; sprop-parameter-sets=do-not-expose; " +
+          "toString=1; constructor=1; x-google-start-bitrate=99999",
+      }),
+      entry("codec-z", "codec", {
+        transportId: "transport-z",
+        mimeType: "video/VP9",
+        sdpFmtpLine: "profile-id=3; max-fr=15; max-fs=1200",
+      }),
+    ]);
+    const connection = {
+      getStats: async () => report as unknown as RTCStatsReport,
+    } as unknown as RTCPeerConnection;
+
+    const accumulator = createStatsAccumulator();
+    const metrics = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+      { trackIdentifier: "capture-track-a" },
+    );
+
+    expect(metrics).toMatchObject({
+      sampleTimestampMs: 2_000,
+      sampleWindowMs: null,
+      rtpStatsId: "outbound-a",
+      rtpSsrc: 111,
+      trackIdentifier: "capture-track-a",
+      mediaSourceFramesPerSecond: 58.5,
+      jitterMs: 4,
+      rttMs: 20,
+      availableOutgoingKbps: 2_500,
+      codec: "video/H264",
+      scalabilityMode: "L2T3_KEY",
+      encoderImplementation: "ExternalEncoder",
+      powerEfficientEncoder: true,
+      intervalFramesEncoded: null,
+    });
+    expect(JSON.stringify(metrics)).not.toContain("sprop-parameter-sets");
+    expect(JSON.stringify(metrics)).not.toContain("x-google-start-bitrate");
+
+    report.get("transport-a")!.selectedCandidatePairId = "pair-z";
+    const wrongTransportPair = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+      { trackIdentifier: "capture-track-a" },
+    );
+    expect(wrongTransportPair).toMatchObject({
+      rtpStatsId: "outbound-a",
+      rttMs: null,
+      availableOutgoingKbps: null,
+    });
+
+    report.get("transport-a")!.selectedCandidatePairId = "pair-a";
+    report.get("codec-a")!.transportId = "transport-z";
+    const wrongTransportCodec = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+      { trackIdentifier: "capture-track-a" },
+    );
+    expect(wrongTransportCodec).toMatchObject({
+      rtpStatsId: "outbound-a",
+      codec: null,
+    });
+    report.get("codec-a")!.transportId = "transport-a";
+
+    report.get("local-a")!.type = "remote-candidate";
+    report.get("remote-candidate-a")!.type = "local-candidate";
+    const malformedCandidateReferences = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+      { trackIdentifier: "capture-track-a" },
+    );
+    expect(malformedCandidateReferences).toMatchObject({
+      rtpStatsId: "outbound-a",
+      rttMs: null,
+      availableOutgoingKbps: null,
+    });
+    report.get("local-a")!.type = "local-candidate";
+    report.get("remote-candidate-a")!.type = "remote-candidate";
+
+    delete report.get("outbound-a")!.transportId;
+    const unboundTransport = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+      { trackIdentifier: "capture-track-a" },
+    );
+    expect(unboundTransport).toMatchObject({
+      rtpStatsId: "outbound-a",
+      codec: null,
+    });
+    report.get("outbound-a")!.transportId = "transport-a";
+
+    report.set("outbound-a-layer-2", {
+      id: "outbound-a-layer-2",
+      type: "outbound-rtp",
+      timestamp: 3_000,
+      kind: "video",
+      ssrc: 112,
+      transportId: "transport-a",
+      mediaSourceId: "source-a",
+      bytesSent: 3_000,
+      framesEncoded: 90,
+    });
+    const ambiguous = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+      { trackIdentifier: "capture-track-a" },
+    );
+    expect(ambiguous).toMatchObject({
+      rtpStatsId: null,
+      codec: null,
+      scalabilityMode: null,
+    });
+  });
+
+  it("rebases sender packet-loss deltas after counter rollback", async () => {
+    const outbound = (
+      timestamp: number,
+      packetsLost: number,
+    ) =>
+      new Map<string, unknown>([
+        [
+          "outbound",
+          {
+            id: "outbound",
+            type: "outbound-rtp",
+            timestamp,
+            kind: "video",
+            ssrc: 101,
+            remoteId: "remote-inbound",
+            bytesSent: timestamp * 10,
+            framesEncoded: timestamp / 10,
+          },
+        ],
+        [
+          "remote-inbound",
+          {
+            id: "remote-inbound",
+            type: "remote-inbound-rtp",
+            timestamp,
+            kind: "video",
+            packetsLost,
+          },
+        ],
+      ]) as unknown as RTCStatsReport;
+    const reports = [
+      outbound(1_000, 1),
+      outbound(2_000, 3),
+      outbound(3_000, 1),
+      outbound(4_000, 4),
+    ];
+    const connection = {
+      getStats: async () => reports.shift()!,
+    } as unknown as RTCPeerConnection;
+    const accumulator = createStatsAccumulator();
+    const sample = () =>
+      collectConnectionMetrics(connection, "send", accumulator);
+    await sample();
+    const stable = await sample();
+    const reset = await sample();
+    const afterReset = await sample();
+
+    expect(stable).toMatchObject({
+      intervalPacketsLost: 2,
+    });
+    expect(reset).toMatchObject({
+      intervalPacketsLost: null,
+    });
+    expect(afterReset).toMatchObject({
+      intervalPacketsLost: 3,
+    });
+  });
+
+  it("rebases interval metrics when the RTP stream or its counters reset", async () => {
+    const inbound = (
+      id: string,
+      timestamp: number,
+      bytesReceived: number,
+      framesDecoded: number,
+      totalDecodeTime: number,
+    ) =>
+      new Map<string, unknown>([
+        [
+          id,
+          {
+            id,
+            type: "inbound-rtp",
+            timestamp,
+            kind: "video",
+            bytesReceived,
+            framesDecoded,
+            totalDecodeTime,
+          },
+        ],
+      ]) as unknown as RTCStatsReport;
+    const reports = [
+      inbound("inbound-a", 1_000, 10_000, 100, 0.5),
+      inbound("inbound-b", 2_000, 20_000, 150, 1.5),
+      inbound("inbound-b", 3_000, 22_000, 160, 1.7),
+      inbound("inbound-b", 4_000, 1_000, 10, 0.1),
+      inbound("inbound-b", 5_000, 3_000, 20, 0.3),
+    ];
+    const connection = {
+      getStats: async () => reports.shift()!,
+    } as unknown as RTCPeerConnection;
+    const accumulator = createStatsAccumulator();
+
+    await collectConnectionMetrics(connection, "receive", accumulator);
+    const streamChanged = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const afterStreamChange = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const countersReset = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const afterCounterReset = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+
+    expect(streamChanged).toMatchObject({
+      bitrateKbps: null,
+      framesPerSecond: null,
+      intervalDecodeMs: null,
+    });
+    expect(afterStreamChange).toMatchObject({
+      bitrateKbps: 16,
+      framesPerSecond: 10,
+    });
+    expect(afterStreamChange.intervalDecodeMs).toBeCloseTo(20);
+    expect(countersReset).toMatchObject({
+      bitrateKbps: null,
+      framesPerSecond: null,
+      intervalDecodeMs: null,
+    });
+    expect(afterCounterReset).toMatchObject({
+      bitrateKbps: 16,
+      framesPerSecond: 10,
+    });
+    expect(afterCounterReset.intervalDecodeMs).toBeCloseTo(20);
+  });
+
+  it("rebases receiver event deltas on SSRC changes and counter resets", async () => {
+    const inbound = (
+      timestamp: number,
+      ssrc: number,
+      framesDropped: number,
+      freezeCount: number,
+      totalFreezesDuration: number,
+      pauseCount: number,
+      totalPausesDuration: number,
+    ) =>
+      new Map<string, unknown>([
+        [
+          "inbound",
+          {
+            id: "inbound",
+            type: "inbound-rtp",
+            timestamp,
+            kind: "video",
+            ssrc,
+            bytesReceived: timestamp * 10,
+            framesDecoded: timestamp / 10,
+            framesDropped,
+            freezeCount,
+            totalFreezesDuration,
+            pauseCount,
+            totalPausesDuration,
+          },
+        ],
+      ]) as unknown as RTCStatsReport;
+    const reports = [
+      inbound(1_000, 101, 2, 1, 0.25, 0, 0),
+      inbound(2_000, 101, 5, 2, 2.75, 1, 5.5),
+      inbound(3_000, 202, 20, 8, 4, 3, 16),
+      inbound(4_000, 202, 22, 9, 6.25, 4, 21.5),
+      inbound(5_000, 202, 1, 0, 0.25, 0, 0.25),
+      inbound(6_000, 202, 4, 1, 2.5, 1, 6.25),
+    ];
+    const connection = {
+      getStats: async () => reports.shift()!,
+    } as unknown as RTCPeerConnection;
+    const accumulator = createStatsAccumulator();
+    const sample = () =>
+      collectConnectionMetrics(connection, "receive", accumulator);
+    const first = await sample();
+    const stable = await sample();
+    const changedSsrc = await sample();
+    const afterSsrcChange = await sample();
+    const reset = await sample();
+    const afterReset = await sample();
+
+    expect(first).toMatchObject({
+      sampleWindowMs: null,
+      intervalFramesDropped: null,
+      intervalFreezeCount: null,
+      intervalFreezeDurationMs: null,
+      intervalPauseCount: null,
+      intervalPauseDurationMs: null,
+    });
+    expect(stable).toMatchObject({
+      sampleWindowMs: 1_000,
+      intervalFramesDropped: 3,
+      intervalFreezeCount: 1,
+      intervalFreezeDurationMs: 2_500,
+      intervalPauseCount: 1,
+      intervalPauseDurationMs: 5_500,
+    });
+    expect(changedSsrc).toMatchObject({
+      rtpSsrc: 202,
+      sampleWindowMs: null,
+      intervalFramesDropped: null,
+      intervalFreezeCount: null,
+      intervalFreezeDurationMs: null,
+      intervalPauseCount: null,
+      intervalPauseDurationMs: null,
+    });
+    expect(afterSsrcChange).toMatchObject({
+      sampleWindowMs: 1_000,
+      intervalFramesDropped: 2,
+      intervalFreezeCount: 1,
+      intervalFreezeDurationMs: 2_250,
+      intervalPauseCount: 1,
+      intervalPauseDurationMs: 5_500,
+    });
+    expect(reset).toMatchObject({
+      sampleWindowMs: 1_000,
+      intervalFramesDropped: null,
+      intervalFreezeCount: null,
+      intervalFreezeDurationMs: null,
+      intervalPauseCount: null,
+      intervalPauseDurationMs: null,
+    });
+    expect(afterReset).toMatchObject({
+      sampleWindowMs: 1_000,
+      intervalFramesDropped: 3,
+      intervalFreezeCount: 1,
+      intervalFreezeDurationMs: 2_250,
+      intervalPauseCount: 1,
+      intervalPauseDurationMs: 6_000,
+    });
+  });
+
+  it("keeps unavailable pause counters unknown and receive-only", async () => {
+    const report = (
+      type: "inbound-rtp" | "outbound-rtp",
+      timestamp: number,
+    ) =>
+      new Map<string, unknown>([
+        [
+          "video",
+          {
+            id: "video",
+            type,
+            timestamp,
+            kind: "video",
+            ssrc: 101,
+            ...(type === "inbound-rtp"
+              ? { bytesReceived: timestamp, framesDecoded: timestamp / 100 }
+              : {
+                  bytesSent: timestamp,
+                  framesEncoded: timestamp / 100,
+                  pauseCount: timestamp / 1_000,
+                  totalPausesDuration: timestamp / 1_000,
+                }),
+          },
+        ],
+      ]) as unknown as RTCStatsReport;
+
+    const receiveAccumulator = createStatsAccumulator();
+    collectConnectionMetricsFromReport(
+      report("inbound-rtp", 1_000),
+      "receive",
+      receiveAccumulator,
+    );
+    const receive = collectConnectionMetricsFromReport(
+      report("inbound-rtp", 2_000),
+      "receive",
+      receiveAccumulator,
+    );
+    expect(receive).toMatchObject({
+      intervalPauseCount: null,
+      intervalPauseDurationMs: null,
+    });
+
+    const sendAccumulator = createStatsAccumulator();
+    collectConnectionMetricsFromReport(
+      report("outbound-rtp", 1_000),
+      "send",
+      sendAccumulator,
+    );
+    const send = collectConnectionMetricsFromReport(
+      report("outbound-rtp", 2_000),
+      "send",
+      sendAccumulator,
+    );
+    expect(send).toMatchObject({
+      intervalPauseCount: null,
+      intervalPauseDurationMs: null,
+    });
+  });
+
+  it("derives a bounded inbound C window from adjacent RTP counters", async () => {
+    const inbound = (
+      timestamp: number,
+      packetsReceived: number,
+      packetsLost: number,
+      framesDecoded: number,
+      totalDecodeTime: number,
+    ) =>
+      new Map<string, unknown>([
+        [
+          "transport",
+          { id: "transport", type: "transport", timestamp },
+        ],
+        [
+          "codec",
+          {
+            id: "codec",
+            type: "codec",
+            timestamp,
+            transportId: "transport",
+            mimeType: "video/H264",
+            sdpFmtpLine:
+              "profile-level-id=42e01f; packetization-mode=1; " +
+              "sprop-parameter-sets=must-not-leave-stats",
+          },
+        ],
+        [
+          "inbound",
+          {
+            id: "inbound",
+            type: "inbound-rtp",
+            timestamp,
+            kind: "video",
+            ssrc: 101,
+            transportId: "transport",
+            codecId: "codec",
+            bytesReceived: timestamp * 10,
+            packetsReceived,
+            packetsLost,
+            framesDecoded,
+            framesDropped: 3,
+            freezeCount: 1,
+            totalFreezesDuration: 0.25,
+            totalDecodeTime,
+            frameWidth: 1_920,
+            frameHeight: 1_080,
+            scalabilityMode: "L3T3_KEY",
+          },
+        ],
+      ]) as unknown as RTCStatsReport;
+    const reports = [
+      inbound(1_000, 1_000, 10, 60, 0.12),
+      inbound(3_000, 2_500, 12, 180, 0.42),
+      inbound(5_000, 4_000, 11, 300, 0.72),
+    ];
+    const connection = {
+      getStats: async () => reports.shift()!,
+    } as unknown as RTCPeerConnection;
+    const accumulator = createStatsAccumulator();
+
+    await collectConnectionMetrics(connection, "receive", accumulator);
+    const stable = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const correctedLoss = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+
+    expect(stable).toMatchObject({
+      sampleWindowMs: 2_000,
+      frameWidth: 1_920,
+      frameHeight: 1_080,
+      intervalPacketsReceived: 1_500,
+      intervalPacketsLost: 2,
+      packetLossPercent: (2 / 1_502) * 100,
+      intervalFramesDecoded: 120,
+      intervalDecodeMs: 2.5,
+      codec: "video/H264",
+      scalabilityMode: null,
+    });
+    expect(JSON.stringify(stable)).not.toContain("sprop-parameter-sets");
+    expect(correctedLoss).toMatchObject({
+      intervalPacketsLost: null,
+      packetLossPercent: null,
+    });
+  });
+
+  it("reports verified inbound audio codec and interval transport facts", async () => {
+    const report = (
+      timestamp: number,
+      videoPacketsReceived: number,
+      videoPacketsLost: number,
+      audioBytesReceived: number,
+      audioPacketsReceived: number,
+      audioPacketsLost: number,
+      audioCodecTransportId = "transport",
+    ) =>
+      new Map<string, unknown>([
+        [
+          "transport",
+          { id: "transport", type: "transport", timestamp },
+        ],
+        [
+          "video-codec",
+          {
+            id: "video-codec",
+            type: "codec",
+            timestamp,
+            transportId: "transport",
+            mimeType: "video/VP8",
+          },
+        ],
+        [
+          "audio-codec",
+          {
+            id: "audio-codec",
+            type: "codec",
+            timestamp,
+            transportId: audioCodecTransportId,
+            mimeType: "audio/opus",
+            clockRate: 48_000,
+            channels: 2,
+            sdpFmtpLine: "minptime=10;useinbandfec=1",
+          },
+        ],
+        [
+          "video-inbound",
+          {
+            id: "video-inbound",
+            type: "inbound-rtp",
+            timestamp,
+            kind: "video",
+            ssrc: 101,
+            transportId: "transport",
+            codecId: "video-codec",
+            bytesReceived: timestamp * 10,
+            packetsReceived: videoPacketsReceived,
+            packetsLost: videoPacketsLost,
+            framesDecoded: timestamp / 20,
+          },
+        ],
+        [
+          "audio-inbound",
+          {
+            id: "audio-inbound",
+            type: "inbound-rtp",
+            timestamp,
+            kind: "audio",
+            ssrc: 202,
+            trackIdentifier: "shared-audio",
+            transportId: "transport",
+            codecId: "audio-codec",
+            bytesReceived: audioBytesReceived,
+            packetsReceived: audioPacketsReceived,
+            packetsLost: audioPacketsLost,
+            jitter: 0.003,
+          },
+        ],
+      ]) as unknown as RTCStatsReport;
+    const reports = [
+      report(1_000, 100, 5, 10_000, 1_000, 5),
+      report(3_000, 190, 15, 50_000, 1_180, 10),
+      report(5_000, 190, 15, 50_000, 1_180, 10, "other-transport"),
+    ];
+    const connection = {
+      getStats: async () => reports.shift()!,
+    } as unknown as RTCPeerConnection;
+    const accumulator = createStatsAccumulator();
+
+    const first = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const stable = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const zeroDenominator = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+
+    expect(first).toMatchObject({
+      packetLossPercent: null,
+      audioBitrateKbps: null,
+      audioPacketLossPercent: null,
+      audioJitterMs: 3,
+      audioCodec: "audio/opus",
+    });
+    expect(stable.packetLossPercent).toBeCloseTo(10);
+    expect(stable.audioBitrateKbps).toBeCloseTo(160);
+    expect(stable.audioPacketLossPercent).toBeCloseTo((5 / 185) * 100);
+    expect(zeroDenominator).toMatchObject({
+      packetLossPercent: null,
+      audioBitrateKbps: 0,
+      audioPacketLossPercent: null,
+      audioCodec: null,
+    });
+  });
+
+  it("derives local inbound playout, jitter-buffer, and concealment evidence safely", async () => {
+    const report = (
+      timestamp: number,
+      video: Record<string, unknown> = {},
+      audio: Record<string, unknown> = {},
+    ) =>
+      new Map<string, unknown>([
+        [
+          "video-inbound",
+          {
+            id: "video-inbound",
+            type: "inbound-rtp",
+            timestamp,
+            kind: "video",
+            ssrc: 101,
+            trackIdentifier: "shared-video",
+            bytesReceived: timestamp * 10,
+            framesDecoded: timestamp / 20,
+            ...video,
+          },
+        ],
+        [
+          "audio-inbound",
+          {
+            id: "audio-inbound",
+            type: "inbound-rtp",
+            timestamp,
+            kind: "audio",
+            ssrc: 202,
+            trackIdentifier: "shared-audio",
+            bytesReceived: timestamp * 2,
+            ...audio,
+          },
+        ],
+      ]) as unknown as RTCStatsReport;
+    const reports = [
+      report(
+        1_000,
+        {
+          estimatedPlayoutTimestamp: 10_000,
+          jitterBufferDelay: 1.2,
+          jitterBufferEmittedCount: 60,
+        },
+        {
+          estimatedPlayoutTimestamp: 10_012.5,
+          jitterBufferDelay: 960,
+          jitterBufferEmittedCount: 48_000,
+          totalSamplesReceived: 48_000,
+          concealedSamples: 480,
+          concealmentEvents: 2,
+        },
+      ),
+      report(
+        3_000,
+        {
+          estimatedPlayoutTimestamp: 12_000,
+          jitterBufferDelay: 4.2,
+          jitterBufferEmittedCount: 180,
+        },
+        {
+          estimatedPlayoutTimestamp: 12_008.5,
+          jitterBufferDelay: 3_120,
+          jitterBufferEmittedCount: 144_000,
+          totalSamplesReceived: 144_000,
+          concealedSamples: 1_440,
+          concealmentEvents: 5,
+        },
+      ),
+      report(
+        5_000,
+        {
+          estimatedPlayoutTimestamp: 14_000,
+          jitterBufferDelay: 7.8,
+          jitterBufferEmittedCount: 300,
+        },
+        {
+          ssrc: 303,
+          trackIdentifier: "replacement-audio",
+          estimatedPlayoutTimestamp: 13_997,
+          jitterBufferDelay: 2_000,
+          jitterBufferEmittedCount: 96_000,
+          totalSamplesReceived: 96_000,
+          concealedSamples: 5_000,
+          concealmentEvents: 30,
+        },
+      ),
+      report(
+        7_000,
+        {
+          estimatedPlayoutTimestamp: 16_000,
+          jitterBufferDelay: 1,
+          jitterBufferEmittedCount: 20,
+        },
+        {
+          ssrc: 303,
+          trackIdentifier: "replacement-audio",
+          estimatedPlayoutTimestamp: 15_996,
+          jitterBufferDelay: 480,
+          jitterBufferEmittedCount: 24_000,
+          totalSamplesReceived: 24_000,
+          concealedSamples: 100,
+          concealmentEvents: 1,
+        },
+      ),
+      report(9_000, {}, { ssrc: 303, trackIdentifier: "replacement-audio" }),
+    ];
+    const voiceHistory = createStatsAccumulator();
+    const voice = { kind: "audio", trackIdentifier: "shared-audio", audioTrackIdentifier: "shared-audio" } as const;
+    collectConnectionMetricsFromReport(reports[0]!, "receive", voiceHistory, voice);
+    const voiceMetrics = collectConnectionMetricsFromReport(reports[1]!, "receive", voiceHistory, voice);
+    expect(voiceMetrics.audioJitterBufferDelayMs).toBeCloseTo(22.5);
+    expect(voiceMetrics.videoJitterBufferDelayMs).toBeNull();
+    expect(voiceMetrics.audioVideoPlayoutDeltaMs).toBeNull();
+
+    const connection = {
+      getStats: async () => reports.shift()!,
+    } as unknown as RTCPeerConnection;
+    const accumulator = createStatsAccumulator();
+
+    const first = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const stable = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const changedAudio = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const reset = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+    const unsupported = await collectConnectionMetrics(
+      connection,
+      "receive",
+      accumulator,
+    );
+
+    expect(first).toMatchObject({
+      audioVideoPlayoutDeltaMs: 12.5,
+      videoJitterBufferDelayMs: null,
+      audioJitterBufferDelayMs: null,
+      audioConcealedSamplesPercent: null,
+      intervalAudioConcealmentEvents: null,
+    });
+    expect(stable.audioVideoPlayoutDeltaMs).toBeCloseTo(8.5);
+    expect(stable.videoJitterBufferDelayMs).toBeCloseTo(25);
+    expect(stable.audioJitterBufferDelayMs).toBeCloseTo(22.5);
+    expect(stable.audioConcealedSamplesPercent).toBeCloseTo(1);
+    expect(stable.intervalAudioConcealmentEvents).toBe(3);
+    expect(changedAudio).toMatchObject({
+      audioVideoPlayoutDeltaMs: -3,
+      audioJitterBufferDelayMs: null,
+      audioConcealedSamplesPercent: null,
+      intervalAudioConcealmentEvents: null,
+    });
+    expect(changedAudio.videoJitterBufferDelayMs).toBeCloseTo(30);
+    expect(reset).toMatchObject({
+      audioVideoPlayoutDeltaMs: -4,
+      videoJitterBufferDelayMs: null,
+      audioJitterBufferDelayMs: null,
+      audioConcealedSamplesPercent: null,
+      intervalAudioConcealmentEvents: null,
+    });
+    expect(unsupported).toMatchObject({
+      audioVideoPlayoutDeltaMs: null,
+      videoJitterBufferDelayMs: null,
+      audioJitterBufferDelayMs: null,
+      audioConcealedSamplesPercent: null,
+      intervalAudioConcealmentEvents: null,
+    });
+  });
+
+  it("uses linked RTCP feedback for outbound audio loss", async () => {
+    const report = (
+      timestamp: number,
+      audioBytesSent: number,
+      packetsReceived: number | undefined,
+      packetsLost: number | undefined,
+      fractionLost: number | undefined = 0.125,
+    ) =>
+      new Map<string, unknown>([
+        [
+          "transport",
+          { id: "transport", type: "transport", timestamp },
+        ],
+        [
+          "video-outbound",
+          {
+            id: "video-outbound",
+            type: "outbound-rtp",
+            timestamp,
+            kind: "video",
+            ssrc: 101,
+            bytesSent: timestamp * 10,
+            packetsSent: timestamp / 10,
+            framesEncoded: timestamp / 20,
+          },
+        ],
+        [
+          "audio-codec",
+          {
+            id: "audio-codec",
+            type: "codec",
+            timestamp,
+            transportId: "transport",
+            mimeType: "audio/opus",
+            clockRate: 48_000,
+            channels: 2,
+          },
+        ],
+        [
+          "audio-outbound",
+          {
+            id: "audio-outbound",
+            type: "outbound-rtp",
+            timestamp,
+            kind: "audio",
+            ssrc: 202,
+            transportId: "transport",
+            codecId: "audio-codec",
+            remoteId: "audio-remote-inbound",
+            bytesSent: audioBytesSent,
+          },
+        ],
+        [
+          "audio-remote-inbound",
+          {
+            id: "audio-remote-inbound",
+            type: "remote-inbound-rtp",
+            timestamp,
+            kind: "audio",
+            packetsReceived,
+            packetsLost,
+            fractionLost,
+            jitter: 0.004,
+          },
+        ],
+      ]) as unknown as RTCStatsReport;
+    const firstReport = report(1_000, 20_000, 500, 1);
+    (firstReport as unknown as Map<string, unknown>).delete(
+      "audio-remote-inbound",
+    );
+    const reports = [
+      firstReport,
+      report(3_000, 50_000, 500, 1),
+      report(5_000, 80_000, 650, 4),
+      report(7_000, 110_000, 50, 1),
+      report(9_000, 140_000, 200, undefined, -1),
+    ];
+    const connection = {
+      getStats: async () => reports.shift()!,
+    } as unknown as RTCPeerConnection;
+    const accumulator = createStatsAccumulator();
+
+    await collectConnectionMetrics(connection, "send", accumulator);
+    const remoteAppeared = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+    );
+    const stable = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+    );
+    const reset = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+    );
+    const invalid = await collectConnectionMetrics(
+      connection,
+      "send",
+      accumulator,
+    );
+
+    expect(remoteAppeared).toMatchObject({
+      audioBitrateKbps: 120,
+      audioPacketLossPercent: null,
+    });
+    expect(stable).toMatchObject({
+      audioBitrateKbps: 120,
+      audioJitterMs: 4,
+      audioCodec: "audio/opus",
+    });
+    expect(stable.audioPacketLossPercent).toBe(12.5);
+    expect(reset.audioPacketLossPercent).toBe(12.5); // Cumulative counters do not define this RTCP interval.
+    expect(invalid.audioPacketLossPercent).toBeNull();
+  });
+});

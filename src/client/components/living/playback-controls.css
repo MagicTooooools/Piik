@@ -1,0 +1,64 @@
+.lr-tv-screen > .lr-remote-input-surface { grid-area: 1 / 1 / 3 / 2; }
+/* Only active remote input takes over the picture's usual reveal gestures. */
+.lr-playback-reveal {
+  display: none;
+  position: absolute;
+  inset: auto auto 0 50%;
+  translate: -50% 0;
+  z-index: 4;
+  width: 44px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--piik-dark-ink);
+  cursor: pointer;
+}
+.lr-playback-reveal::after {
+  content: "";
+  width: 24px;
+  height: 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 72%, var(--piik-dark-wall));
+  box-shadow: 0 0 0 1px var(--piik-dark-wall);
+}
+.lr-playback-reveal:is(:hover, :focus-visible)::after { background: currentColor; }
+.lr-playback-reveal:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.lr-playback-window { display: inline-flex; align-items: center; flex: none; gap: 4px; }
+.lr-playback-window::before { content: ""; flex: none; width: 1px; height: 20px; margin-right: 4px; background: var(--control-edge); }
+.lr-playback-more { display: inline-flex; }
+.lr-playback-picture-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.lr-playback-picture-options .lr-btn { width: 100%; padding: 0 8px; }
+.lr-playback-menu { --playback-menu-padding: 8px; position: fixed; inset: auto; margin: 0; padding: var(--playback-menu-padding); max-width: calc(100vw - 16px); overflow: auto; overscroll-behavior: contain; }
+.lr-playback-menu:is(:popover-open, .\:popover-open) { display: grid; gap: 6px; animation: lr-language-open var(--motion-surface) var(--spring); }
+.lr-playback-settings { --playback-menu-padding: 16px; width: min(560px, calc(100vw - 16px)); container: playback-settings / inline-size; }
+.lr-playback-settings:has(> .lr-viewer-settings.is-single) { width: min(360px, calc(100vw - 16px)); }
+/* Sections differ in height, so they fill two columns in reading order. */
+.lr-viewer-settings { --viewer-settings-gap: 24px; columns: 2; column-gap: var(--viewer-settings-gap); width: 100%; }
+.lr-viewer-settings.is-single { columns: auto; }
+.lr-viewer-settings section { min-width: 0; break-inside: avoid; }
+.lr-viewer-settings section:not(:last-child) { margin-bottom: var(--viewer-settings-gap); }
+.lr-viewer-settings-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: var(--control-dense-size); margin-bottom: 12px; }
+.lr-viewer-settings h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 12px; font-weight: 650; }
+.lr-viewer-settings-heading .lr-btn { width: auto; }
+.lr-playback-settings-heading { position: sticky; top: calc(-1 * var(--playback-menu-padding)); z-index: 1; margin: calc(-1 * var(--playback-menu-padding)) calc(-1 * var(--playback-menu-padding)) 6px; padding: 8px var(--playback-menu-padding); background: var(--paper); border-bottom: 1px solid var(--line); }
+.lr-playback-settings-heading h3 { margin: 0; font-size: 14px; font-weight: 650; }
+.lr-viewer-settings .lr-row-group { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.lr-viewer-settings .lr-row-group > * { min-width: 0; }
+.lr-viewer-settings .lr-row-group:has(.lr-switch-item) { display: flex; align-items: center; }
+.lr-viewer-settings .lr-switch-item .lr-cap { white-space: normal; line-height: 1.4; }
+.lr-viewer-settings p { color: var(--muted); font-size: 11px; line-height: 1.6; margin: 10px 0 0; }
+.lr-playback-menu .lr-comic-tip-wrap { display: block; }
+@container media-stage (max-width: 440px) {
+  .lr-tv-screen > .lr-tv-overlay.has-comic { gap: 4px; padding: 6px; }
+  .lr-tv-overlay > .lr-waiting-caption { min-height: 1.4em; }
+  .lr-tv-overlay > .lr-waiting-caption > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lr-playback-menu:is(:popover-open, .\:popover-open), .lr-playback-settings { animation: none; }
+}
+
+@container playback-settings (max-width: 480px) {
+  .lr-viewer-settings { --viewer-settings-gap: 16px; columns: auto; }
+}

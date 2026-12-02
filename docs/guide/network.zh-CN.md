@@ -1,0 +1,110 @@
+# 进阶网络排查
+
+下文适用于 3.0 内测版。正式版请查阅[已发布的指南](https://piik.tv/docs/zh/network.html)。
+
+[English](./network.md) · 简体中文 · [问题排查](./troubleshooting.zh-CN.md)
+
+站点能打开，但画面、语音或文件下载连不上时，按下方现象查找。打不开站点或进不了房间时，查看[问题排查](./troubleshooting.zh-CN.md#常见问题)。
+
+- **同一邀请在别的浏览器里正常：** [检查 WebRTC 限制](#浏览器限制了-webrtc)。
+- **换成热点就正常：** [检查原网络的 UDP、VPN 和防火墙](#校园网或严格-nat)。
+- **异地朋友之间无法传画面、语音或文件：** [尝试共用虚拟局域网](#可选虚拟局域网)。
+- **有地址发现错误，或可以管理路由器：** [检查 STUN、IPv6 与端口映射](#stunipv6-与路由器检查)。
+
+文字、历史、消息表情和附件描述通过站点连接传送；画面、语音和文件内容使用设备间连接。
+聊天也失败时，先查[站点连接与房间托管](./troubleshooting.zh-CN.md#聊天或历史记录加载不出来)。
+
+![参与者通过站点与房间托管端交换文字、历史和附件描述；画面、语音和文件内容走点对点连接。](../assets/guide/network-paths.zh-CN.svg)
+
+## 校园网或严格 NAT
+
+如果只有一位观众受影响，让这位观众切到手机热点并重新打开同一邀请，分享者先保持原来的网络。如果热点下画面或文件传输正常，原网络不行，再检查原网络的 UDP、VPN 和防火墙规则。
+网页能打开，不代表点对点流量也能通过。
+
+- 用默认 WebRTC 设置的浏览器对照，具体步骤见下节。
+- 朋友们能使用同一个组网工具时，可按[虚拟局域网步骤](#可选虚拟局域网)尝试。
+- 受管理的网络可请网络管理员检查 UDP 限制，或换用其他网络。
+- 如果加入的是 Piik Server 站点，请问站点管理员是否为连不上的画面、语音或文件提供转发。有这项服务时，Piik 可以用它兜底。如果你管理房间，请在 **房间设置 → 网络** 中检查 **使用站点转发**，开启后点 **保存**。
+
+线路由 Piik 自动选择。App 的自动 **公网地址** 通过 Cloudflare Tunnel 提供站点网页和信令，画面、语音和文件内容仍需可用的 WebRTC 线路。
+[Cloudflare Tunnel 路由说明](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/protocols/)（英文）
+
+## 浏览器限制了 WebRTC
+
+浏览器设置、VPN 或隐私扩展可能阻止点对点流量，即使站点连接与聊天都正常。
+
+1. 用默认设置、未启用相关隐私扩展的浏览器打开同一邀请。
+2. 如果能正常使用，检查原浏览器的 **WebRTC** 或 **IP 泄露保护**，允许点对点连接需要的 UDP。
+3. 重试观看、语音或下载。学校或公司统一管理的设置需由管理员检查。
+
+<details>
+<summary>Chrome / Vivaldi 设置</summary>
+
+`disable_non_proxied_udp` 表示限制未经代理的 UDP。Chrome 扩展可能控制此策略，即使浏览器没有显式开关。
+Vivaldi 在 **设置 → 隐私和安全 → WebRTC IP 处理** 中提供 **广播 IP 以获得最佳 WebRTC 性能**。
+
+直连会向对端暴露网络地址。调整阻止连接的设置，其他隐私设置可按需保留。
+参考 [Chrome 策略说明](https://developer.chrome.com/docs/extensions/reference/api/privacy#property-network)
+与 [Vivaldi 隐私设置](https://help.vivaldi.com/desktop/privacy/privacy-settings/)（英文）。
+
+</details>
+
+## STUN、IPv6 与路由器检查
+
+这部分适合查看 App 日志，或管理站点、路由器的人。只修改你能管理的设备与设置。
+
+<details>
+<summary>STUN 地址发现</summary>
+
+STUN 用于发现点对点连接可以尝试的地址。App 的 **局域网使用** 模式只下发所选网络上的本地 STUN 地址。
+**公网地址** 和独立 Server 默认下发公共 STUN 地址。
+更换 STUN 只影响地址发现。站点管理员已有 TURN 服务时，可查看适用构建与配置。[App 和 Server 的 ICE 配置参考](../../prototype/channel-server/README.md#ice-server-configuration)
+
+STUN 服务会收到参与者的公网 IP，请选择信任的服务。
+[WebRTC 连接说明](https://webrtc.org/getting-started/peer-connections)介绍了地址发现的作用（英文）。
+
+</details>
+
+<details>
+<summary>IPv6 与路由器映射</summary>
+
+宽带、路由器和双方设备都有可用 IPv6 时，Piik 可以与 IPv4 一起尝试。保留 IPv4；IPv6 仍受防火墙约束。
+路由器菜单因型号而异，可参考厂商的 [IPv6 配置说明](https://support.google.com/googlehome/answer/6361450?hl=zh-Hans)。
+
+支持的 UPnP、PCP 或 NAT-PMP 可以让 Native App 为点对点套接字申请映射，浏览器不会申请这些映射。
+端口映射不能直接让打不开的邀请网页变得可访问。光猫和路由器都做 NAT 时，可按对应型号的桥接或 AP 模式说明减少一层，修改前先备份。
+运营商共享公网地址（CGNAT）位于上游，需向运营商咨询公网 IPv4 或 IPv6。
+
+参考厂商的 [UPnP 说明](https://support.google.com/googlehome/answer/6274337?hl=zh-Hans)
+和[双重 NAT 示例](https://www.tp-link.com/us/support/faq/3113/)（英文）。
+
+</details>
+
+## 可选：虚拟局域网
+
+异地朋友之间无法传画面、语音或文件时，可尝试共用一个虚拟局域网。
+工具须提供彼此可达的虚拟地址，并传输网页流量和 WebRTC UDP；只加速某个游戏的功能不够。
+选择朋友们都能使用的工具：
+
+- **[UU](https://uu.163.com/blog/lan-multiplayer-guide-net.html)：** 使用通用局域网组网入口，加入同一房间；在 Piik 中选择 App 所在设备的 UU 虚拟 IPv4 地址。
+- **[贝锐蒲公英](https://service.oray.com/question/10258.html)：** 电脑和手机安装客户端，加入同一个对等网络。手机按系统提示允许 VPN 连接；朋友可用单独分配的[成员账号](https://service.oray.com/question/36199.html)加入。在 Piik 中选择成员列表里运行 Piik App 的设备的虚拟 IPv4 地址。
+- **[Tailscale](https://tailscale.com/docs/how-to/quickstart)（英文教程）：** 各设备安装后，邀请朋友加入同一个私有网络（tailnet）；选择 App 所在设备的 Tailscale IPv4 地址（`100.x.y.z`）。
+- **[ZeroTier](https://docs.zerotier.com/quickstart/)（英文教程）：** 各设备加入同一个网络 ID，再到管理页面授权设备；选择 App 所在设备分配到的虚拟 IPv4 地址。
+
+![加入同一虚拟网络，在 App 局域网使用模式中选择虚拟地址，再发送站点地址或房间链接并确认证书。](../assets/guide/virtual-lan.zh-CN.svg)
+
+1. 所有人在各自的设备上运行组网工具，加入同一虚拟网络。
+2. 托管本地站点的人在运行 Piik App 的那台设备上，打开组网工具并查看它分配给这台设备的虚拟 IPv4 地址。在 Piik App 启动页选择 **局域网使用**，选中同一个地址，再点 **进入 Piik**。如果 App 正在使用另一模式，先结束现有活动。如果已启用 **启动 App 时打开我的站点**，先取消该设置，再正常退出并重新打开 App。
+3. 托管者创建或打开目标房间，复制 Piik 生成的房间邀请并发给朋友。朋友与托管者[核对本地证书](./troubleshooting.zh-CN.md#本地-https-证书提示)，再通过邀请进房。
+4. 大家试发一条聊天消息，再试观看、语音或文件下载。使用期间所有人保持组网工具运行，托管者也保持 Piik App 运行。
+
+虚拟地址变化后，重新选择地址并发送新链接。不要发送 `localhost`，它指向每位收件人自己的设备。
+
+- **网页打不开：** 查[本地访问与防火墙](./troubleshooting.zh-CN.md#本地邀请打不开)。
+- **聊天或历史加载失败：** 查[房间托管](./troubleshooting.zh-CN.md#聊天或历史记录加载不出来)。
+- **聊天正常，画面、语音或文件不通：** 检查组网工具是否支持受影响设备之间的 WebRTC UDP 通信。如果其中一台设备在 Windows 上运行 Piik App，请该设备的使用者[允许 Piik 的 UDP 媒体通信通过防火墙](./troubleshooting.zh-CN.md#本地邀请打不开)。仍有问题时，再查[WebRTC 设置](#浏览器限制了-webrtc)。
+- **麦克风或远控权限不可用：** 使用 HTTPS 邀请，检查[浏览器权限](./troubleshooting.zh-CN.md#无法使用麦克风或远程控制)。
+
+仅与信任的朋友组网。仍然失败时，按[反馈说明](./troubleshooting.zh-CN.md#反馈问题)收集同一次尝试的报告。
+
+如果需要 App 或 Server 的固定公网地址，可用现有 frp 服务或自建隧道。[frp 与樱花映射教程](./frp.zh-CN.md)

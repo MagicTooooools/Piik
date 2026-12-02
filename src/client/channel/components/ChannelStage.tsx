@@ -1,0 +1,620 @@
+import { channelErrorPresentation } from "../../ui/error-presentation";
+import { udpPreparationCopy } from "../presentation";
+import { memberName, duplicateMemberNames } from "../member-name";
+import { createPortal } from "react-dom";
+import { useStagePicture, type StagePictureSource } from "./use-stage-picture";
+import { PawnSvg } from "../../components/living/Pawn";
+import { participantColor } from "../../components/living/participant-color";
+import { Glyph } from "../../ui/icons";
+import { useCopy, type Copy } from "../../ui/copy";
+import { ChannelVideo, ChannelWatchVideo, PictureComic, PictureFailure, ScreenStageCaption, screenStageComic, WatchPeerAction, type ScreenStageStatus, type WatchReceiving } from "./ChannelMedia";
+import { ChannelAction } from "./ChannelAction";
+import type { ChannelActions, ChannelScreenInput } from "../types";
+import type { ScreenPlaybackError } from "../../media/viewer-playback";
+import "./channel-stage.css";
+import type { InputTransport } from "../../remote-control/input-route";
+import type { RoomInteractionSession } from "../../lib/room-interactions";
+import type { RemoteControlMode } from "../../remote-control/protocol";
+import type { ChannelRemoteControlState, ChannelStopShortcut } from "../app-link";
+import { HostRemoteControl } from "../../components/living/HostRemoteControl";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { stageFocusSidebar, fittedStage, type StageTile } from "../stage-layout";
+import type { useTheaterMode } from "../../components/living/use-theater-mode";
+import { VoiceMicrophoneButton } from "../../room-voice/VoiceAudioButtons";
+import { Btn, Cap } from "../../components/living/primitives";
+import { Tooltip } from "../../components/living/Tooltip";
+import { useAnchoredPopover } from "../../components/living/use-anchored-popover";
+import { ChannelUser, ViewingGlyph } from "./ChannelUser";
+import { screenTitle, viewingAppearance, type AudiencePerson } from "../presentation";
+import type { MessageReactions, ScreenSource } from "../protocol";
+import { ChannelContentReactions } from "./ChannelContentReactions";
+import { BrandLoader } from "../../components/living/BrandMark";
+import type { PublicationActions } from "./ChannelShareControl";
+import { AudioVolumeMenu } from "../../components/living/AudioVolumeMenu";
+import { ChannelSettingsDialog, ChannelSettingsError } from "./ChannelSettingsDialog";
+import { useSettingsAction } from "../../ui/use-settings-action";
+import { ChannelDiagnosisHelp } from "../../components/ChannelDiagnosisHelp";
+import { diagnoseChannelFact, type ChannelDiagnosis } from "../../ui/diagnosis";
+import { Comic, type ComicKind } from "../../components/living/Comic";
+
+function PictureDeliveryHelp({ diagnosis, admitted, playbackFailed, routeFailed, onRetry }: {
+  diagnosis: ChannelDiagnosis; admitted: boolean | undefined; playbackFailed: boolean; routeFailed: boolean; onRetry?: () => void;
+}) {
+  const { t } = useCopy();
+  const [open, setOpen] = useState(false);
+  return <>
+    <ChannelAction icon="help" label={t("screen.pictureHelp")} iconOnly quiet onClick={() => setOpen(true)} />
+    {open && <ChannelSettingsDialog compact title={t("screen.pictureHelp")} onClose={() => setOpen(false)}>
+      <div className="c3-settings-panels c3-diagnosis-result">
+        {routeFailed && <Comic kind="route-failed" theme="paper" />}
+        <p className="c3-diagnosis-verdict">{t(diagnosis.message)}</p>
+        {onRetry && diagnosis.next && <Btn icon="refresh" size="compact" tone="primary"
+          title={diagnosis.next} cap={diagnosis.next}
+          onClick={() => { setOpen(false); onRetry(); }} />}
+        <ChannelDiagnosisHelp diagnosis={diagnosis} details={admitted && !playbackFailed ? ["diagnosis.roomAdmitted"] : undefined} />
+      </div>
+    </ChannelSettingsDialog>}
+  </>;
+}
+
+interface SourceAudioControl {
+  level: number; muted: boolean; hasAudio: boolean; available: boolean; busy: boolean;
+  canMute?: boolean;
+  onChange(settings: { level?: number; muted?: boolean }): Promise<void>;
+}
+
+function usePublicationControl(resultHost?: HTMLElement | null) {
+  const { run, error } = useSettingsAction(resultHost !== null, resultHost);
+  const feedback = error && <ChannelSettingsError error={error} />;
+  return { run, feedback: resultHost && feedback ? createPortal(feedback, resultHost) : feedback };
+}
+
+function ScreenPauseControl({ source, onPause, resultHost }: {
+  source: ScreenStageSource; onPause: ChannelStageProps["onPause"]; resultHost?: HTMLElement | null;
+}) {
+  const { t } = useCopy();
+  const action = usePublicationControl(resultHost);
+  return <><Btn icon={source.paused ? "play" : "pause"} quiet size="dense"
+    title={{ text: source.pauseAvailable === false
+      ? t("screen.actionAfterReconnect", { action: t(source.paused ? "host.resume" : "host.pause") })
+      : t(source.paused ? "host.resume" : "host.pause") }} pressed={source.paused}
+    disabled={source.pauseAvailable === false || source.pausePending}
+    hint={source.paused ? "hint-resume" : "hint-pause"} busy={source.pausePending}
+    onClick={() => { void action.run(() => onPause(source.id, !source.paused)); }} />
+    {action.feedback}
+  </>;
+}
+
+function SourceSound({ sound, title, resultHost }: { sound: SourceAudioControl; title: string; resultHost?: HTMLElement | null }) {
+  const { t } = useCopy();
+  const action = usePublicationControl(resultHost);
+  const silent = sound.muted || sound.level === 0;
+  const available = sound.hasAudio && sound.available;
+  return <><span className="c3-source-audio">
+    <AudioVolumeMenu volume={sound.level} onVolume={level => void action.run(() => sound.onChange({ level, muted: false }))}
+      label="host.shareVolume" heading={t("screen.sharedSound", { title })}
+      disabled={!available || sound.busy}>
+      <Btn icon={!sound.hasAudio || silent ? "speakerOff" : "speaker"} quiet size="dense"
+        title={!sound.hasAudio ? "playback.noAudio" : !sound.available ? "host.shareVolume.unavailable"
+          : silent ? "host.shareVolume.unmute" : "host.shareVolume.mute"}
+        disabled={!available || sound.busy && !(sound.canMute && !silent)} tone={silent ? "on" : undefined}
+        onClick={() => void action.run(() => sound.onChange({ level: sound.level || 1, muted: !silent }))} />
+    </AudioVolumeMenu>
+  </span>{action.feedback}</>;
+}
+
+export interface ScreenStageSource extends StagePictureSource {
+  kind: "screen";
+  id: string;
+  userId: string;
+  name: string;
+  source: ScreenSource;
+  title: string | null;
+  onRoom?: () => void;
+  avatar?: string;
+  roomName: string;
+  /** This page controls the share; its actual endpoint can be the App. */
+  owned: boolean;
+  /** This source runs on this machine; preview audio must not feed back. */
+  localSource: boolean;
+  subscribed: boolean;
+  /** A different room is being browsed; the same player retains its watch. */
+  hidden?: boolean;
+  paused: boolean;
+  audience: readonly AudiencePerson[];
+  reactions?: MessageReactions;
+  deliveryFailed?: boolean;
+  playbackError?: ScreenPlaybackError;
+  /** The last Watch or Retry picture failure, shown wherever this picture currently is. */
+  pictureFailure?: string;
+  clearPictureFailure?(): void;
+  roomAdmitted?: boolean;
+  deliveryScope?: string;
+  stage?: ScreenStageStatus;
+  stream?: MediaStream;
+  sourceAudio?: SourceAudioControl;
+  shareControls?: (actions: PublicationActions, compact: boolean) => ReactNode;
+  interaction?: RoomInteractionSession | null;
+  sourceMicrophone?: { enabled: boolean; busy?: boolean; disabled?: boolean; canDisable?: boolean; error?: string; onEnabled: (enabled: boolean) => void };
+  inputs?: readonly ChannelScreenInput[];
+  input?: InputTransport;
+  remoteControl?: Omit<ChannelRemoteControlState, "requests"> & { requests: (ChannelRemoteControlState["requests"][number] & { name: string })[] };
+  pending?: boolean;
+  pausePending?: boolean;
+  pauseAvailable?: boolean;
+  available?: boolean;
+}
+
+export interface WatchStageSource extends StagePictureSource {
+  actionFailure?: string;
+  clearActionFailure?(): void;
+  awaitingSource?: boolean;
+  kind: "watch";
+  id: string; userId: string; name: string; title: string; roomName: string; avatar?: string;
+  owned: boolean; subscribed: boolean; hidden?: boolean; paused: boolean; pending?: boolean; available?: boolean;
+  shareControls?: ReactNode;
+  player?: import("../watch-playback").WatchPlayer;
+  website: boolean; browserSource: boolean; originalPageAvailable: boolean; onAppWatch?: () => void; onFocusWindow(): Promise<void>;
+  originalPageUnavailable?: string;
+  receiving?: WatchReceiving;
+  audience: readonly AudiencePerson[];
+  onRoom(): void; onJoin(): void; onLeave(): void; onStop(): void; onResume(): Promise<void>;
+  onPlayback(patch: Partial<Pick<import("../protocol").WatchPlayback, "paused" | "position" | "rate">>): Promise<void>;
+}
+export interface WaitingStageSource {
+  roomId?: string;
+  kind: "waiting"; id: string; userId: string; name: string; title: string; roomName: string; avatar?: string;
+  hidden?: boolean; onClose(): void;
+}
+export type ChannelStageSource = ScreenStageSource | WatchStageSource | WaitingStageSource;
+/** A picture's surface lives while it has any live input, so a moment without a selection keeps its candidate. */
+const hasPicture = (source: ScreenStageSource) => source.stage?.step !== "requesting" && (!!source.stream || !!source.inputs?.length);
+const stageTitle = (source: ChannelStageSource, t: Copy["t"]) => source.kind === "screen" ? screenTitle(source, t) : source.title;
+
+function stagePictureRatio(tile: Element) {
+  const video = tile.querySelector<HTMLVideoElement>('video[data-selected="true"]');
+  return video?.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+}
+
+function SourceOfferAction({ source, disabled, onWatch }: {
+  source: ScreenStageSource | WatchStageSource; disabled: boolean; onWatch(id: string): void;
+}) {
+  const { t } = useCopy();
+  let join = () => onWatch(source.id);
+  if (source.kind === "watch") {
+    const { receiving } = source;
+    if (source.browserSource || receiving?.peerAvailable && !receiving.peerUnavailable) join = source.onJoin;
+    else if (source.onAppWatch) return <ChannelAction icon="window" label={t("watch.openPage")}
+      disabled={disabled} busy={source.pending} onClick={source.onAppWatch} />;
+    else {
+      const hint = receiving?.peerAvailable && receiving.peerUnavailable ? channelErrorPresentation(receiving.peerUnavailable, t).message
+        : source.originalPageUnavailable ?? (source.originalPageAvailable ? t("watch.connectApp") : undefined);
+      return hint ? <small>{hint}</small> : null;
+    }
+  }
+  return <ChannelAction icon="eye" label={t("screen.watch")} hint="hint-watch"
+    disabled={disabled} busy={source.pending} onClick={join} />;
+}
+
+const audienceHeadings = [
+  ["active", "screen.pictureReceived"],
+  ["preparing", "screen.audienceConnecting"],
+  ["failed", "screen.audienceUnavailable"],
+  ["joined", "watch.joined"],
+  ["notWatching", "screen.audienceNotWatching"],
+] as const;
+
+export function SourceAudience({ people, joined = false }: { people: readonly AudiencePerson[]; joined?: boolean }) {
+  const { t } = useCopy();
+  const id = useId(), trigger = useRef<HTMLSpanElement>(null), panel = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const panelRef = useAnchoredPopover(trigger, panel, { side: "above", align: "end", maxHeight: 360 });
+  const duplicates = duplicateMemberNames(people);
+  const groups: Record<AudiencePerson["state"], AudiencePerson[]> = { active: [], preparing: [], failed: [], joined: [], notWatching: [] };
+  for (const person of people) groups[person.state].push(person);
+  const count = groups[joined ? "joined" : "active"].length;
+  const title = !joined && (groups.preparing.length || groups.failed.length)
+    ? t("screen.audienceSummary", { received: String(count), connecting: String(groups.preparing.length), failed: String(groups.failed.length) })
+    : t(joined ? "watch.viewersCount" : "screen.pictureReceivedCount", { count: String(count) });
+  const label = t(joined ? "watch.joined" : "screen.viewers");
+  return <span ref={trigger} className="c3-screen-audience">
+    <Btn icon={joined ? viewingAppearance.joined.icon : "eye"} quiet size="dense" expanded={open} controls={id} popoverTarget={id}
+      title={{ text: title }} textTooltip={!joined} iconOverlay={<>
+        <span aria-hidden="true">{count}</span>
+        {(["preparing", "failed"] as const).map(state => groups[state].length > 0 &&
+          <span key={state} className="c3-audience-count" data-viewing={state} aria-hidden="true">
+            <ViewingGlyph state={state} size={14} />{groups[state].length}
+          </span>)}
+      </>} />
+    <div id={id} ref={panelRef} popover="auto" role="dialog" aria-label={label}
+      className="lr-anchored-card c3-screen-audience-panel" onToggle={event => {
+        if (event.target === event.currentTarget) setOpen(event.newState === "open");
+      }}>
+      {people.length ? audienceHeadings.map(([state, heading]) => {
+        const members = groups[state];
+        if (!members.length) return null;
+        const headingId = `${id}-${state}`;
+        // The heading says the state once, with its glyph; a row is the person.
+        return <section key={state} aria-labelledby={headingId}>
+          <h3 id={headingId} className="c3-section-label"><span data-viewing={state}><ViewingGlyph state={state} size={14} />{t(heading)}</span> <span>{members.length}</span></h3>
+          {members.map(person => <ChannelUser key={person.userId} id={person.userId} name={memberName(person.userId, person.name, duplicates.has(person.name))}
+            avatar={person.avatar} self={false} owner={false} online
+            description={person.udpPreparation && t("connection.localUdpStatus", { status: t(udpPreparationCopy[person.udpPreparation]) })} />)}
+        </section>;
+      }) : <><h3>{label}</h3><p>{t(joined ? "watch.noViewers" : "screen.noViewers")}</p></>}
+    </div>
+  </span>;
+}
+
+export interface ChannelStageProps {
+  layoutHome?: HTMLElement | null;
+  /** Measure the settled living-room area before painting a companion change. */
+  companion: "chat" | "people" | "none";
+  theaterMode: ReturnType<typeof useTheaterMode>;
+  buffering?: import("../../components/living/PlaybackSettings").PlaybackSettingsProps["buffering"];
+  sources: ChannelStageSource[];
+  focusedId: string | null;
+  canSubscribe: boolean;
+  onFocus: (id: string | null) => void;
+  onWatch: (id: string) => void;
+  onUnwatch: (id: string) => void;
+  onRetryPicture?: (id: string) => void;
+  onPause: (id: string, paused: boolean) => Promise<void>;
+  onStop: (id: string) => void;
+  onPresentation?: ChannelActions["screenPresentation"];
+  onInputPolicy: (publicationId: string, mode: RemoteControlMode, password?: string) => Promise<void>;
+  onInputDecide: (publicationId: string, requestId: string, allow: boolean) => Promise<void>;
+  onInputSimultaneous: (publicationId: string, enabled: boolean) => Promise<void>;
+  onInputShortcut: (publicationId: string, key?: number) => Promise<ChannelStopShortcut>;
+}
+
+function SourceControl({ source, onInputPolicy, onInputDecide, onInputSimultaneous, onInputShortcut }: {
+  source: ScreenStageSource & { remoteControl: NonNullable<ScreenStageSource["remoteControl"]> };
+} & Pick<ChannelStageProps, "onInputPolicy" | "onInputDecide" | "onInputSimultaneous" | "onInputShortcut">) {
+  const shortcut = useCallback((key?: number) => onInputShortcut(source.id, key), [onInputShortcut, source.id]);
+  return <HostRemoteControl {...source.remoteControl} iconOnly size="dense"
+    onPolicy={(mode, password) => onInputPolicy(source.id, mode, password)}
+    onDecide={(id, allow) => onInputDecide(source.id, id, allow)}
+    onShortcut={source.remoteControl.canSetStopShortcut ? shortcut : undefined}
+    onSimultaneous={enabled => onInputSimultaneous(source.id, enabled)} />;
+}
+
+/** Subscription belongs to the caller. Focus only changes the layout of existing players. */
+export function ChannelStage({ layoutHome, companion, theaterMode: [theater, setTheater], buffering, sources, focusedId, canSubscribe, onFocus: onChangeFocus, onWatch, onUnwatch, onRetryPicture, onPause, onStop, onPresentation,
+  onInputPolicy, onInputDecide, onInputSimultaneous, onInputShortcut }: ChannelStageProps) {
+  const { lang, t } = useCopy();
+  const retained = sources.filter(source => source.kind === "waiting" || source.owned || source.subscribed || source.kind === "screen" && source.stage?.step === "requesting");
+  const active = retained.filter(source => !source.hidden);
+  const available = sources.filter((source): source is ScreenStageSource | WatchStageSource => source.kind !== "waiting" && !source.hidden && !retained.includes(source));
+  const focused = active.find(source => source.id === focusedId);
+  const automaticEmbed = (focused?.kind === "watch" && focused.player?.presentation.kind === "embed" ? focused
+    : active.find(source => source.kind === "watch" && source.player?.presentation.kind === "embed"))?.id;
+  const layoutSources = JSON.stringify([active.map(source => source.id), available.map(source => source.id)]);
+  const stage = useRef<HTMLElement>(null), grid = useRef<HTMLDivElement>(null);
+  useStagePicture(stage, sources);
+  const pendingFocus = useRef<{ id: string; trigger: Element | null } | null>(null);
+  const onFocus = (id: string | null) => {
+    pendingFocus.current = id && id !== focused?.id
+      ? { id, trigger: document.activeElement?.closest(".c3-monitor-layout-action button") ?? null }
+      : null;
+    onChangeFocus(id);
+  };
+  const [columns, setColumns] = useState<number>();
+  const fitGrid = !theater && (!focused || active.length === 1);
+  const [tileSizes, setTileSizes] = useState<StageTile[]>();
+  const [focusedWidth, setFocusedWidth] = useState<number>();
+  const [sideStrip, setSideStrip] = useState(false);
+  useLayoutEffect(() => {
+    const parent = stage.current, tiles = grid.current;
+    if (!parent || !tiles || theater || !active.length) { setColumns(undefined); setSideStrip(false); setTileSizes(undefined); return; }
+    const measure = () => {
+      const style = getComputedStyle(parent), children = [...parent.children].filter(child => getComputedStyle(child).display !== "none") as HTMLElement[];
+      const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+      const gap = parseFloat(style.rowGap) || 0;
+      const layout = getComputedStyle(tiles);
+      const width = tiles.clientWidth;
+      const tileGap = parseFloat(layout.columnGap) || 0;
+      const minimumWidth = parseFloat(layout.getPropertyValue("--stage-tile-min"));
+      if (focused && !fitGrid) {
+        const main = tiles.querySelector<HTMLElement>("article.is-focused")!;
+        const thumbs = [...tiles.querySelectorAll<HTMLElement>("article.is-thumbnail")];
+        setFocusedWidth(width);
+        setSideStrip(stageFocusSidebar(width, tiles.clientHeight, stagePictureRatio(main),
+          main.querySelector("footer")!.offsetHeight + 2, tileGap, thumbs.map(tile => ({ width: tile.offsetWidth, height: tile.offsetHeight })), minimumWidth));
+        return;
+      }
+      const availableHeight = style.maxHeight.endsWith("px") && style.flexGrow === "0" ? parseFloat(style.maxHeight) : parent.clientHeight;
+      const height = availableHeight - padding - children.filter(child => child !== tiles).reduce((sum, child) => sum + child.offsetHeight, 0)
+        - gap * (children.length - 1);
+      const footer = Math.max(...[...tiles.querySelectorAll<HTMLElement>("article:not([hidden]) > footer")].map(node => node.offsetHeight));
+      const ratios = [...tiles.children].filter(tile => !(tile as HTMLElement).hidden).map(stagePictureRatio);
+      const minimumHeight = parseFloat(layout.getPropertyValue("--c3-stage-picture-min"));
+      const fitted = fittedStage(width, height, ratios, tileGap, footer, minimumWidth, minimumHeight);
+      setColumns(fitted.columns);
+      setTileSizes(fitted.tiles);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(parent);
+    if (fitGrid && parent.parentElement) observer.observe(parent.parentElement);
+    if (focused && !fitGrid) {
+      observer.observe(tiles);
+      for (const thumb of tiles.querySelectorAll("article.is-thumbnail")) observer.observe(thumb);
+    }
+    const selection = new MutationObserver(measure);
+    selection.observe(tiles, { subtree: true, attributes: true, attributeFilter: ["data-selected"] });
+    for (const child of parent.children) if (child !== tiles) observer.observe(child);
+    for (const footer of tiles.querySelectorAll("article > footer")) observer.observe(footer);
+    tiles.addEventListener("loadedmetadata", measure, true);
+    tiles.addEventListener("resize", measure, true);
+    window.addEventListener("resize", measure);
+    measure();
+    return () => {
+      observer.disconnect();
+      selection.disconnect();
+      tiles.removeEventListener("loadedmetadata", measure, true);
+      tiles.removeEventListener("resize", measure, true);
+      window.removeEventListener("resize", measure);
+    };
+  }, [layoutSources, focused?.id, theater, lang, companion, layoutHome, fitGrid]);
+  useLayoutEffect(() => {
+    for (const tile of grid.current?.querySelectorAll<HTMLElement>('article[hidden], article.is-thumbnail') ?? []) {
+      for (const panel of tile.querySelectorAll<HTMLElement>('[popover]:popover-open')) panel.hidePopover();
+    }
+  }, [layoutSources, focused?.id]);
+  useLayoutEffect(() => {
+    const request = pendingFocus.current;
+    pendingFocus.current = null;
+    const tiles = grid.current;
+    if (!tiles || !request || request.id !== focused?.id) return;
+    // The focus button can scroll the strip down and disappears when its tile moves to the main row.
+    tiles.scrollTop = 0;
+    if (request.trigger && !request.trigger.isConnected && document.activeElement === document.body) {
+      const main = tiles.querySelector<HTMLElement>(".c3-monitor-tile.is-focused");
+      if (!main) return;
+      const player = main.querySelector<HTMLVideoElement>('video[data-selected="true"]');
+      const target = player?.checkVisibility({ visibilityProperty: true }) ? player
+        : [...main.querySelectorAll<HTMLButtonElement>("button:enabled")].find(button =>
+          button.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && !button.closest("[inert]"));
+      target?.focus({ preventScroll: true });
+      if (document.activeElement === target) return;
+      main.tabIndex = -1;
+      main.addEventListener("blur", () => main.removeAttribute("tabindex"), { once: true });
+      main.focus({ preventScroll: true });
+    }
+  }, [focused?.id]);
+  const hasFocusedMedia = focused?.kind === "watch" ? !!focused.player?.video : focused?.kind === "screen" && hasPicture(focused);
+  useEffect(() => { if (!hasFocusedMedia) setTheater(false); }, [focused?.id, hasFocusedMedia, setTheater]);
+  if (!sources.length) return null;
+  const layoutInToolbar = layoutHome && !theater;
+  const layoutControls = active.length > 1 && <div className="c3-monitor-layout">
+    {focused && <label className="c3-theater-source">
+      <select className="lr-select" aria-label={t("screen.switchScreen")} value={focused.id} onChange={event => onFocus(event.target.value)}>
+        {active.map(source => <option key={source.id} value={source.id}>{stageTitle(source, t)} / {source.name} / {source.roomName}</option>)}
+      </select></label>}
+    <div className="lr-toggle" role="group" aria-label={t("screen.layout")}>
+      <Tooltip kind="hint-screen-grid" text={t("screen.gridView")}>
+        <button type="button" className={!focused ? "is-selected" : undefined} aria-pressed={!focused}
+          aria-label={t("screen.gridView")} onClick={() => onFocus(null)}>
+          <Glyph name="screenGrid" size={16} /><span>{t("screen.grid")}</span>
+        </button>
+      </Tooltip>
+      <Tooltip kind="hint-screen-focus" text={t("screen.focusView")}>
+        <button type="button" className={focused ? "is-selected" : undefined} aria-pressed={!!focused}
+          aria-label={t("screen.focusView")} onClick={() => onFocus(focused?.id ?? active[0].id)}>
+          <Glyph name="screenFocus" size={16} /><span>{t("screen.focus")}</span>
+        </button>
+      </Tooltip>
+    </div>
+  </div>;
+
+  return <section ref={stage} hidden={!active.length && !available.length} className={`c3-monitor${theater && focused ? " is-theater" : ""}`} aria-label={t("screen.sharedScreens")}>
+
+    {retained.length > 0 && <>
+      <header className="c3-monitor-heading" hidden={!active.length || !!layoutInToolbar}>
+        <div><Glyph name="tv" size={18} /><Cap k={{ text: t("screen.screens") }} /><small>{active.length}</small></div>
+        {layoutInToolbar ? createPortal(layoutControls, layoutHome) : layoutControls}
+      </header>
+      <div ref={grid} data-fitted={fitGrid && !!tileSizes || undefined} data-side-strip={!fitGrid && !!focused && !theater && sideStrip || undefined} hidden={!active.length} className={`c3-monitor-grid${focused ? " is-focused" : active.length > 1 ? " is-grid" : ""}`}
+        style={{
+          "--stage-columns": columns ?? 1,
+          "--stage-thumbnails": Math.max(1, active.length - 1),
+          "--stage-focused-width": focusedWidth === undefined ? undefined : `${focusedWidth}px`,
+        } as CSSProperties}>
+        {retained.map(source => {
+          const index = active.indexOf(source);
+          const isFocused = source.id === focused?.id;
+          const thumbnail = !source.hidden && !!focused && !isFocused;
+          const focusable = active.length > 1 && !isFocused;
+          const remainder = active.length % (columns ?? 1);
+          const centeredStart = !source.hidden && !focused && remainder && index === active.length - remainder ? (columns ?? 1) - remainder + 1 : undefined;
+          const size = fitGrid ? tileSizes?.[index] : undefined;
+          const compactCaption = !!size && size.width <= 480;
+          const tileStyle = {
+            gridColumn: centeredStart ? `${centeredStart} / span 2` : undefined,
+            "--stage-picture-width": size && `${size.width}px`,
+            "--stage-picture-height": size && `${size.height}px`,
+          } as CSSProperties;
+          if (source.kind === "watch") return <WatchStageTile key={source.id} source={source} thumbnail={thumbnail} focused={isFocused} automaticPlayback={source.id === automaticEmbed}
+            compactCaption={compactCaption} focusable={focusable} style={tileStyle} onFocus={onFocus} theaterMode={theater && isFocused}
+            onToggleTheater={() => { onFocus(source.id); setTheater(!theater); }} />;
+          const waiting = source.kind === "waiting";
+          const microphone = !waiting && source.sourceMicrophone;
+          const title = stageTitle(source, t);
+          const sourceLabel = `${title} / ${source.name} / ${source.roomName}${!waiting && source.localSource ? ` / ${t("screen.localPreview")}` : ""}`;
+          const playbackFailed = !waiting && source.playbackError !== undefined;
+          const failed = !waiting && !source.paused && (playbackFailed || source.deliveryFailed);
+          const waitingForInput = !waiting && !source.localSource && canSubscribe && source.stage?.step === "routing";
+          const diagnosis = !waiting && diagnoseChannelFact({ area: "screen", paused: source.paused,
+            deliveryFailed: source.deliveryFailed, waitingForInput, playbackError: source.playbackError });
+          const retryable = failed || !waiting && !waitingForInput;
+          const comic: ComicKind | undefined = thumbnail || source.hidden ? undefined : waiting ? "share-ended"
+            : source.pictureFailure ? undefined : source.paused ? "host-paused" : playbackFailed && diagnosis ? "playback-failed"
+            : source.deliveryFailed ? "recovering" : !failed && source.stage ? screenStageComic(source.stage) : undefined;
+          const help = diagnosis && canSubscribe && !waiting && !source.pending && !source.hidden;
+          const publishingActions: PublicationActions = resultHost => !waiting && source.owned && <>
+            {source.sourceAudio && <SourceSound sound={source.sourceAudio} title={title} resultHost={resultHost} />}
+            {microphone && <VoiceMicrophoneButton draw="voice-microphone" active={microphone.enabled}
+              quiet busy={microphone.busy && !(microphone.enabled && microphone.canDisable)}
+              disabled={(microphone.disabled || microphone.busy) && !(microphone.enabled && microphone.canDisable)}
+              hint={microphone.enabled ? "hint-microphone-off" : "hint-microphone-on"}
+              onClick={() => microphone.onEnabled(!microphone.enabled)} />}
+            <ScreenPauseControl source={source} onPause={onPause} resultHost={resultHost} />
+          </>;
+          return <article key={source.id} data-compact-caption={compactCaption || undefined} hidden={source.hidden} inert={source.hidden} className={`c3-monitor-tile${isFocused ? " is-focused" : ""}${thumbnail ? " is-thumbnail" : ""}`}
+            style={tileStyle}
+            data-publication-id={source.id} data-focusable={focusable || undefined} data-playback-controls-scope
+            aria-label={sourceLabel}
+            onClick={event => {
+              if (!focusable || (event.target instanceof Element && event.target.closest("button, input, select, a, [popover], .lr-media-controls"))) return;
+              onFocus(source.id);
+            }}>
+            {waiting ? <div className="c3-monitor-wait">{comic && <PictureComic kind={comic} />}<Glyph name="tv" size={24} /><span role="status">{t("screen.shareEnded", { name: source.name })}</span></div> : hasPicture(source) ? <ChannelVideo buffering={buffering} stream={source.stream} owned={source.owned} localSource={source.localSource} sourcePaused={source.paused} stage={source.stage}
+              onRetryPicture={onRetryPicture ? () => onRetryPicture(source.id) : undefined} retryAvailable={canSubscribe && source.available !== false && !source.pending}
+              failure={source.pictureFailure} clearFailure={source.clearPictureFailure}
+              presentation={source.hidden ? "background" : thumbnail ? "thumbnail" : "full"} inputs={source.inputs} onPresentation={onPresentation} input={source.input}
+              interaction={source.interaction}
+              theaterMode={theater && isFocused} onToggleTheater={() => {
+                onFocus(source.id); setTheater(!theater);
+              }}
+              label={sourceLabel} />
+              : <div className="c3-monitor-wait" data-failed={failed || undefined}>
+                {comic && <PictureComic kind={comic} />}
+                {source.paused || failed || waitingForInput ? <Glyph name={source.paused ? "pause" : failed ? "x" : "tv"} size={24} /> : <BrandLoader />}
+                <span role="status">{source.paused ? t("host.pauseNotice") : playbackFailed && diagnosis ? t(diagnosis.message)
+                  : source.deliveryFailed ? t("screen.deliveryRetry") : source.stage ? <ScreenStageCaption stage={source.stage} /> : t("screen.connectingPicture")}</span>
+                {!source.paused && !source.owned && !source.localSource && (retryable || help) &&
+                  <div className="c3-monitor-wait-actions">
+                    {onRetryPicture && retryable && <Btn icon="refresh" size="compact" quiet
+                      title="screen.retryPicture" cap="screen.retryPicture" disabled={!canSubscribe || source.available === false || source.pending}
+                      onClick={() => onRetryPicture(source.id)} />}
+                    {help && <PictureDeliveryHelp
+                      key={source.deliveryScope} diagnosis={diagnosis} admitted={source.roomAdmitted} playbackFailed={playbackFailed}
+                      routeFailed={!playbackFailed && !!source.deliveryFailed}
+                      onRetry={onRetryPicture ? () => onRetryPicture(source.id) : undefined} />}
+                  </div>}
+                {source.pictureFailure && <PictureFailure error={source.pictureFailure} onDismiss={source.clearPictureFailure} />}</div>}
+            <footer>
+              <div className="c3-monitor-source-row" data-tooltip-controls>
+                <div className="c3-monitor-source-info">
+                  <PawnSvg centered color={participantColor(source.userId)} identity={source.userId} avatar={source.avatar} />
+                  <div className="c3-monitor-source">
+                    <Tooltip overflow={{ text: title, selector: "strong" }}><strong>{title}</strong></Tooltip>
+                  </div>
+                  {!waiting && <div className="c3-monitor-social">
+                    <ChannelContentReactions reactions={source.reactions} session={source.interaction ?? null}
+                      target={{ publicationId: source.id }} disabled={source.available === false} effectsEnabled={!source.hidden}
+                      effectAnchor={() => grid.current?.querySelector(`[data-publication-id="${CSS.escape(source.id)}"] .c3-monitor-source-info > .lr-person`) ?? null} />
+                    <SourceAudience people={source.audience} />
+                  </div>}
+                </div>
+                <div className="c3-monitor-tile-actions">
+                  {active.length > 1 && !isFocused && <Tooltip className="c3-monitor-layout-action" kind="hint-screen-focus"
+                    text={t("screen.focusNamed", { title })}><Btn icon="screenFocus" quiet size="dense"
+                      title={{ text: t("screen.focusNamed", { title }) }} onClick={() => onFocus(source.id)} /></Tooltip>}
+                  {!waiting && source.owned && <div className="c3-monitor-publishing" role="group"
+                    aria-label={t("screen.sharingControls", { title })}>
+                    {source.shareControls ? !source.hidden && source.shareControls(publishingActions, compactCaption) : publishingActions()}
+                    {source.remoteControl && <SourceControl source={{ ...source, remoteControl: source.remoteControl }}
+                      onInputPolicy={onInputPolicy} onInputDecide={onInputDecide} onInputSimultaneous={onInputSimultaneous} onInputShortcut={onInputShortcut} />}
+                    <span className="c3-monitor-close"><Btn icon="stop" tone="danger" size="dense"
+                      title={{ text: t("screen.stopSharing", { title }) }}
+                      hint="hint-share-stop" busy={source.pending} disabled={source.pending} onClick={() => onStop(source.id)} /></span>
+                  </div>}
+                  {(waiting || !source.owned) && <span className="c3-monitor-close"><Btn icon="x" quiet size="dense"
+                    title={{ text: t("screen.stopWatching", { title }) }}
+                    hint="hint-close" busy={!waiting && source.pending} disabled={!waiting && source.pending} onClick={waiting ? source.onClose : () => onUnwatch(source.id)} /></span>}
+                </div>
+              </div>
+              {microphone && <ChannelSettingsError error={microphone.error ?? null} />}
+            </footer>
+          </article>;
+        })}
+      </div>
+    </>}
+    {available.length > 0 && <section className="c3-monitor-directory" aria-label={t("screen.availableScreens")}>
+      <div className="c3-monitor-directory-heading"><Glyph name="tv" size={17} />
+        <Cap k={{ text: t("screen.availableToWatch") }} /><small>{available.length}</small>
+      </div>
+      <div className="c3-monitor-offers">
+        {available.map(source => <div key={source.id} className="c3-monitor-offer" data-source-id={source.id}
+          role="group" aria-label={`${stageTitle(source, t)} / ${source.name} / ${source.roomName}`}>
+          <div className="c3-monitor-offer-identity">
+            <PawnSvg centered color={participantColor(source.userId)} identity={source.userId} avatar={source.avatar} />
+            <div><Tooltip overflow={{ text: stageTitle(source, t), selector: "strong" }}><strong>{stageTitle(source, t)}</strong></Tooltip><small>{source.name}<span aria-hidden="true"> / </span>{source.onRoom ? <button type="button" className="c3-source-room" onClick={source.onRoom}>{source.roomName}</button> : source.roomName}{source.paused ? ` / ${t("host.paused")}` : ""}</small></div>
+          </div>
+          <div className="c3-monitor-offer-actions" data-tooltip-controls>
+            {source.kind === "watch" ? <SourceAudience people={source.audience} joined /> : <SourceAudience people={source.audience} />}
+            <SourceOfferAction source={source} disabled={!canSubscribe || source.available === false} onWatch={onWatch} />
+          </div>
+          {source.kind === "watch" && source.actionFailure && <PictureFailure error={source.actionFailure} onDismiss={source.clearActionFailure} />}
+          {source.kind === "screen" && source.pictureFailure && <PictureFailure error={source.pictureFailure} onDismiss={source.clearPictureFailure} />}
+        </div>)}
+      </div>
+    </section>}
+  </section>;
+}
+
+function WatchStageTile({ source, thumbnail, compactCaption, focused, focusable, style, onFocus, theaterMode, onToggleTheater, automaticPlayback }: {
+  source: WatchStageSource; thumbnail: boolean; compactCaption: boolean; focused: boolean; focusable: boolean; style: CSSProperties;
+  onFocus(id: string | null): void; theaterMode: boolean; onToggleTheater(): void;
+  automaticPlayback: boolean;
+}) {
+  const { t } = useCopy();
+  const embedded = source.player?.presentation.kind === "embed";
+  const playbackAction = useSettingsAction(!source.hidden, source.player);
+  const windowAction = useSettingsAction(!source.hidden, source.player);
+  return <article data-compact-caption={compactCaption || undefined} hidden={source.hidden} inert={source.hidden} data-embed={source.player?.presentation.kind === "embed" || undefined} data-publication-id={source.id} data-source-kind="watch" data-watch-mode={source.receiving?.mode} data-focusable={focusable || undefined} data-playback-controls-scope
+    className={`c3-monitor-tile${focused ? " is-focused" : ""}${thumbnail ? " is-thumbnail" : ""}`}
+    style={style}
+    aria-label={`${source.title} / ${source.name} / ${source.roomName}`} onClick={event => {
+      if (focusable && !(event.target instanceof Element && event.target.closest("button, input, select, a, [popover], .lr-media-controls"))) onFocus(source.id);
+    }}>
+    {source.player ? <ChannelWatchVideo player={source.player} owned={source.owned} paused={source.paused} label={source.title}
+      actionFeedback={source.actionFailure || playbackAction.error || windowAction.error ? <>
+        {source.actionFailure && <PictureFailure error={source.actionFailure} onDismiss={source.clearActionFailure} />}
+        {playbackAction.error && <PictureFailure error={playbackAction.error} onDismiss={playbackAction.clearError} />}
+        {windowAction.error && <PictureFailure error={windowAction.error} onDismiss={windowAction.clearError} />}
+      </> : undefined}
+      website={source.website} originalPageAvailable={source.originalPageAvailable} originalPageUnavailable={source.originalPageUnavailable} onAppWatch={source.onAppWatch} onFocusWindow={() => { void windowAction.run(source.onFocusWindow); }}
+      receiving={source.receiving} retryPending={source.pending} automaticPlayback={automaticPlayback} nativeStage={focused || !focusable && !thumbnail}
+      disabled={source.available === false} presentation={source.hidden ? "background" : thumbnail ? "thumbnail" : "full"}
+      theaterMode={theaterMode} onToggleTheater={onToggleTheater}
+      onPlayback={patch => { if (embedded && patch.paused === false) onFocus(source.id); void playbackAction.run(() => source.onPlayback(patch)); }}
+      onResume={() => {
+        if (embedded) {
+          onFocus(source.id);
+          if (source.player?.presentation.kind === "embed") source.player.presentation.element.scrollIntoView({ block: "nearest" });
+        }
+        // The player owns recovery failures, including a failed replacement.
+        void source.onResume().catch(() => {});
+      }} />
+      : <div className="c3-monitor-wait" role="status">{source.actionFailure ? <PictureFailure error={source.actionFailure} onDismiss={source.clearActionFailure} /> : source.website && !source.pending ? <><Glyph name="globe" size={25} /><span>{t(source.awaitingSource ? "watch.waiting" : "watch.browserFailed")}</span>
+        {!source.owned && (source.onAppWatch
+          ? <Btn icon="window" title="watch.openPage" cap="watch.openPage" disabled={source.available === false} onClick={source.onAppWatch} />
+          : !(source.receiving?.peerAvailable && !source.receiving.peerUnavailable) && (source.originalPageUnavailable
+            ? <small>{source.originalPageUnavailable}</small> : source.originalPageAvailable && <small>{t("watch.connectApp")}</small>))}
+        {source.receiving && <WatchPeerAction receiving={source.receiving} />}</>
+        : <><BrandLoader /><span>{t("watch.waiting")}</span></>}</div>}
+    <footer><div className="c3-monitor-source-row" data-tooltip-controls>
+      <div className="c3-monitor-source-info">
+        <PawnSvg centered color={participantColor(source.userId)} identity={source.userId} avatar={source.avatar} />
+        <div className="c3-monitor-source"><Tooltip overflow={{ text: source.title, selector: "strong" }}><strong>{source.title}</strong></Tooltip>
+        </div>
+        <div className="c3-monitor-social"><SourceAudience people={source.audience} joined /></div>
+      </div>
+      <div className="c3-monitor-tile-actions">
+        {focusable && !focused && <Tooltip className="c3-monitor-layout-action" kind="hint-screen-focus"
+          text={t("screen.focusNamed", { title: source.title })}><Btn icon="screenFocus" quiet size="dense"
+          title={{ text: t("screen.focusNamed", { title: source.title }) }} onClick={() => onFocus(source.id)} /></Tooltip>}
+        {source.owned ? <div className="c3-monitor-publishing" role="group" aria-label={t("screen.sharingControls", { title: source.title })}>
+          {!source.hidden && source.shareControls}
+          <span className="c3-monitor-close"><Btn icon="stop" tone="danger" size="dense"
+            title="watch.stop" busy={source.pending} disabled={source.pending} onClick={source.onStop} /></span>
+        </div> :
+        <span className="c3-monitor-close"><Btn icon="x" quiet size="dense"
+          title="watch.leave" busy={source.pending} disabled={source.pending}
+          onClick={source.onLeave} /></span>}
+      </div>
+    </div></footer>
+  </article>;
+}
