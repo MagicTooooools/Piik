@@ -39,7 +39,7 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use captures::{Capture, CaptureEffect, CapturePhase, PageCaptures, SourceKind, SourceLease};
+use captures::{CapturePhase, PageCaptures, SourceKind, SourceLease};
 use futures_util::{
     future::{AbortHandle, Abortable, BoxFuture, Shared},
     stream::FuturesUnordered,
@@ -1301,32 +1301,6 @@ async fn send_control(
     Ok(())
 }
 
-async fn retire_page_capture(
-    writer: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    external_page: &mut whip::Page,
-    captures: &mut BTreeMap<Uuid, Capture>,
-    publication_id: Uuid,
-) -> Result<()> {
-    if external_page.remove(publication_id) {
-        let event = external_input_event(
-            publication_id,
-            None,
-            None,
-            true,
-            None,
-        );
-        send_control(writer, event).await?;
-    }
-    if let Some(capture) = captures.remove(&publication_id) {
-        if let Some(CapturePhase::Committing(generation)) = capture.pending.as_ref().map(|p| &p.phase) {
-            if external_page.resources.get(generation).is_some_and(|resource| resource.termination.result.is_some()) {
-                external_page.resources.remove(generation);
-            }
-        }
-    }
-    Ok(())
-}
-
 #[derive(Deserialize)]
 struct Request<T = Operation> {
     id: String,
@@ -1503,50 +1477,6 @@ fn external_input_event(
     event
 }
 
-fn retire_external(
-    captures: &mut BTreeMap<Uuid, Capture>,
-    page: &mut whip::Page,
-    publication: Uuid,
-    generation: Uuid,
-) -> Option<Value> {
-    let mut resource = page.resources.remove(&generation)?;
-    let ended = resource.termination.result.take()?;
-    let capture = captures.get_mut(&publication)?;
-    if !capture.retire_producer(generation)
-        || !page.permits.get(&publication).is_some_and(|permit| permit.id == resource.permit)
-    {
-        return None;
-    }
-    let retired = ended.as_ref().err().is_some_and(|error| error == "room_unavailable");
-    if retired {
-        page.remove(publication);
-    }
-    Some(external_format_event(
-        capture.external_event(publication, false, retired, ended.as_ref().err().map(String::as_str)),
-        resource.control.unsupported_video_format(),
-    ))
-}
-
-fn cancel_external_input(
-    publication: Uuid,
-    capture: Option<&mut Capture>,
-    external: &mut whip::Page,
-) -> Option<Value> {
-    let active = capture.and_then(|capture| {
-        if capture.pending.as_ref().is_some_and(|pending| pending.kind == SourceKind::External) {
-            capture.pending = None;
-        }
-        capture.source().and_then(SourceLease::external_identity)
-    });
-    if active.is_some() {
-        Some(external_input_event(publication, active, None, false, None))
-    } else {
-        external
-            .remove(publication)
-            .then(|| external_input_event(publication, None, None, true, None))
-    }
-}
-
 fn external_format_event(mut event: Value, format: Option<piik_channel_native::peer::UnsupportedVideoFormat>) -> Value {
     if event["error"] == "external_video_format_unsupported" {
         if let Some(format) = format {
@@ -1626,7 +1556,6 @@ async fn connection(
             let mut microphones = None;
             let mut previews = FuturesUnordered::new();
             let (external_requests, mut external_queue) = mpsc::channel(8);
-            let mut external_page = whip::Page::default();
             let mut external_offers: FuturesUnordered<
                 BoxFuture<
                     'static,
@@ -1682,7 +1611,7 @@ async fn connection(
                         let result = authority.and_then(|authority| {
                             anyhow::ensure!(!cancelled, "capture_cancelled");
                             anyhow::ensure!(authority.is_current(), "room_unavailable");
-                            if let Some(permit) = external_page.permits.get(&publication_id) {
+                            if let Some(permit) = captures.external_page.permits.get(&publication_id) {
                                 anyhow::ensure!(permit.room == room_id && !permit.stopped(), "capture_room_mismatch");
                                 return Ok(permit.descriptor(app.port));
                             }
@@ -1698,7 +1627,7 @@ async fn connection(
                                 (watching.publication, watching.id)
                             }.boxed());
                             let descriptor = permit.descriptor(app.port);
-                            external_page.permits.insert(publication_id, permit);
+                            captures.external_page.permits.insert(publication_id, permit);
                             Ok(descriptor)
                         });
                         let response = control_reply(id, result);
@@ -1706,8 +1635,8 @@ async fn connection(
                         continue;
                     }
                     Some((publication_id, permit_id)) = external_revocations.next(), if !external_revocations.is_empty() => {
-                        if !external_page.permits.get(&publication_id).is_some_and(|permit| permit.id == permit_id) { continue; }
-                        external_page.remove(publication_id);
+                        if !captures.external_page.permits.get(&publication_id).is_some_and(|permit| permit.id == permit_id) { continue; }
+                        captures.external_page.remove(publication_id);
                         let event = external_input_event(publication_id, None, None, true, None);
                         timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
                         continue;
@@ -1717,7 +1646,7 @@ async fn connection(
                             whip::Request::Inspect { permit, generation, response } => {
                                 let result = if permit.stopped() {
                                     Err(StatusCode::GONE)
-                                } else if external_page.resources.get(&generation).is_some_and(|resource| {
+                                } else if captures.external_page.resources.get(&generation).is_some_and(|resource| {
                                     resource.permit == permit.id && !resource.control.is_stopped()
                                 }) {
                                     Ok(())
@@ -1727,7 +1656,7 @@ async fn connection(
                                 let _ = response.send(result);
                             }
                             whip::Request::Offer { permit, offer, response } => {
-                                if permit.stopped() || !external_page.permits.get(&permit.publication).is_some_and(|p| Arc::ptr_eq(p, &permit)) {
+                                if permit.stopped() || !captures.external_page.permits.get(&permit.publication).is_some_and(|p| Arc::ptr_eq(p, &permit)) {
                                     let _ = response.send(Err(StatusCode::GONE)); continue;
                                 }
                                 let commands = host.clone();
@@ -1741,7 +1670,7 @@ async fn connection(
                                 }.boxed());
                             }
                             whip::Request::Delete { permit, generation, response } => {
-                                let Some(resource) = external_page.resources.get_mut(&generation).filter(|r| r.permit == permit.id) else {
+                                let Some(resource) = captures.external_page.resources.get_mut(&generation).filter(|r| r.permit == permit.id) else {
                                     response.send_replace(Some(StatusCode::NOT_FOUND)); continue;
                                 };
                                 if resource.termination.request_delete(response) { resource.control.stop(); }
@@ -1763,7 +1692,7 @@ async fn connection(
                                 pending.request = cancel.clone();
                                 pending.phase = CapturePhase::WaitingForExternal(generation);
                                 let ended = prepared.lease.ended.take().expect("external generation owns completion");
-                                external_page.resources.insert(generation, whip::Resource { permit: permit.id, control: prepared.lease.control(), termination: Default::default() });
+                                captures.external_page.resources.insert(generation, whip::Resource { permit: permit.id, control: prepared.lease.control(), termination: Default::default() });
                                 external_ends.push(async move {
                                     (publication_id, generation, ended.await.unwrap_or_else(|_| Err("external_input_stopped".into())))
                                 }.boxed());
@@ -1786,7 +1715,7 @@ async fn connection(
                                 let _ = response.send(Err(StatusCode::UNPROCESSABLE_ENTITY));
                                 let reason = error.to_string();
                                 let retired = reason == "room_unavailable";
-                                if retired { external_page.remove(publication_id); }
+                                if retired { captures.external_page.remove(publication_id); }
                                 let event = captures.publications.get(&publication_id).unwrap().external_event(publication_id, false, retired, Some(&reason));
                                 timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
                             }
@@ -1813,9 +1742,9 @@ async fn connection(
                                 let error = error.to_string();
                                 let retired = error == "room_unavailable";
                                 capture.pending = None;
-                                if retired { external_page.remove(publication_id); }
+                                if retired { captures.external_page.remove(publication_id); }
                                 let event = capture.external_event(publication_id, false, retired, Some(&error));
-                                match external_page.resources.get(&generation) {
+                                match captures.external_page.resources.get(&generation) {
                                     Some(resource) => external_format_event(event, resource.control.unsupported_video_format()),
                                     None => event,
                                 }
@@ -1825,12 +1754,12 @@ async fn connection(
                         continue;
                     }
                     Some((publication_id, generation, ended)) = external_ends.next(), if !external_ends.is_empty() => {
-                        let Some(resource) = external_page.resources.get_mut(&generation) else { continue; };
+                        let Some(resource) = captures.external_page.resources.get_mut(&generation) else { continue; };
                         resource.termination.finish(ended);
                         if captures.publications.get_mut(&publication_id).and_then(|capture| capture.pending_for(generation)).is_some_and(|pending| matches!(pending.phase, CapturePhase::Committing(_))) {
                             continue;
                         }
-                        if let Some(event) = retire_external(&mut captures.publications, &mut external_page, publication_id, generation) {
+                        if let Some(event) = captures.retire_external(publication_id, generation) {
                             timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
                         }
                         continue;
@@ -1868,25 +1797,9 @@ async fn connection(
                         timeout(IO_TIMEOUT, writer.send(Message::Text(response.to_string().into()))).await??;
                         continue;
                     }
-                    effects = captures.next(
-                        |generation| external_page.resources.get(&generation).is_some_and(|r| r.termination.result.is_some()),
-                        |publication| external_page.permits.contains_key(&publication),
-                    ) => {
-                        for effect in effects {
-                            let event = match effect {
-                                CaptureEffect::Write(value) => Some(value),
-                                CaptureEffect::RemovePermit(publication) => {
-                                    external_page.remove(publication);
-                                    None
-                                }
-                                CaptureEffect::ClosePermit(publication) => external_page.remove(publication)
-                                    .then(|| external_input_event(publication, None, None, true, None)),
-                                CaptureEffect::RetireExternal { publication_id, generation } =>
-                                    retire_external(&mut captures.publications, &mut external_page, publication_id, generation),
-                            };
-                            if let Some(event) = event {
-                                send_control(&mut writer, event).await?;
-                            }
+                    events = captures.next() => {
+                        for event in events {
+                            send_control(&mut writer, event).await?;
                         }
                         continue;
                     }
@@ -1907,7 +1820,7 @@ async fn connection(
                         if !piik_channel_native::peer::supports_external_input() {
                             Err(anyhow!("external_input_unavailable"))
                         } else if let Some(permit) =
-                            external_page.permits.get(&publication_id)
+                            captures.external_page.permits.get(&publication_id)
                         {
                             if permit.room != room_id || permit.stopped() {
                                 Err(anyhow!("capture_room_mismatch"))
@@ -2251,11 +2164,7 @@ async fn connection(
                         Err(anyhow!("capture_pending"))
                     }
                     Operation::CancelExternalInput { publication_id } => {
-                        if let Some(event) = cancel_external_input(
-                            publication_id,
-                            captures.publications.get_mut(&publication_id),
-                            &mut external_page,
-                        ) {
+                        if let Some(event) = captures.cancel_external_input(publication_id) {
                             timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
                         }
                         Ok(Value::Null)
@@ -2305,16 +2214,14 @@ async fn connection(
                         }
                     }
                     Operation::StopCapture { publication_id, capture_id: None, successor_watch_id: None } => {
-                        retire_page_capture(&mut writer, &mut external_page, &mut captures.publications, publication_id).await?;
+                        if let Some(event) = captures.retire_page_capture(publication_id) {
+                            send_control(&mut writer, event).await?;
+                        }
                         Ok(Value::Null)
                     }
                     Operation::StopSelectedCapture { capture_id } => {
-                        let publication = captures.publications.iter().find_map(|(publication, capture)| {
-                            matches!(&capture.active, Some(SourceLease::Capture { lease, .. }) if lease.id == capture_id)
-                                .then_some(*publication)
-                        });
-                        if let Some(publication_id) = publication {
-                            retire_page_capture(&mut writer, &mut external_page, &mut captures.publications, publication_id).await?;
+                        if let Some(event) = captures.stop_selected(capture_id) {
+                            send_control(&mut writer, event).await?;
                         }
                         Ok(Value::Null)
                     }

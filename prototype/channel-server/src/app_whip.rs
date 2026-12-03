@@ -366,11 +366,12 @@ mod tests {
             let (commands, mut native) = mpsc::channel(1);
             let (response, http) = oneshot::channel();
             let mut http = Some(http);
-            let mut capture = Capture::default();
-            let mut page = Page {
-                permits: BTreeMap::from([(publication, permit.clone())]),
-                resources: BTreeMap::new(),
-            };
+            let mut captures = PageCaptures::default();
+            captures
+                .external_page
+                .permits
+                .insert(publication, permit.clone());
+            let capture = captures.publications.entry(publication).or_default();
             let (_cancel, registration) = capture
                 .prepare(SourceKind::External, SourceAudioSettings::default())
                 .unwrap();
@@ -393,10 +394,9 @@ mod tests {
             assert!(!pending.result.is_closed());
             match cause {
                 "page" => {
-                    let event =
-                        cancel_external_input(publication, Some(&mut capture), &mut page).unwrap();
+                    let event = captures.cancel_external_input(publication).unwrap();
                     assert_eq!(event["state"], "closed");
-                    assert!(!page.permits.contains_key(&publication));
+                    assert!(!captures.external_page.permits.contains_key(&publication));
                 }
                 "permit" => permit.revoke(),
                 "http" => {
@@ -459,11 +459,12 @@ mod tests {
                 format!("Bearer {}", permit.token).parse().unwrap(),
             );
             assert!(inputs.authorized(permit.id, &headers).is_some());
-            let mut page = Page {
-                permits: BTreeMap::from([(publication, permit.clone())]),
-                resources: BTreeMap::new(),
-            };
-            let mut capture = Capture::default();
+            let mut captures = PageCaptures::default();
+            captures
+                .external_page
+                .permits
+                .insert(publication, permit.clone());
+            let capture = captures.publications.entry(publication).or_default();
             let previous = Uuid::new_v4();
             let cancelled = first_frame.then(|| {
                 let (cancelled, _) = capture
@@ -477,11 +478,12 @@ mod tests {
                 gain: 0.5,
             };
             capture.audio_settings = audio_settings;
-            let event = cancel_external_input(publication, Some(&mut capture), &mut page).unwrap();
+            let event = captures.cancel_external_input(publication).unwrap();
             assert_eq!(
                 event,
                 external_input_event(publication, None, None, true, None)
             );
+            let capture = captures.publications.get_mut(&publication).unwrap();
             assert!(capture.pending.is_none());
             assert_eq!(capture.audio_settings, audio_settings);
             assert!(cancelled.is_none_or(|request| request.is_aborted()));
@@ -489,7 +491,7 @@ mod tests {
                 inputs.authorized(permit.id, &headers).is_none(),
                 "late offers must lose their original permit"
             );
-            assert!(!page.permits.contains_key(&publication));
+            assert!(!captures.external_page.permits.contains_key(&publication));
 
             let next = Uuid::new_v4();
             let (current, _) = capture
