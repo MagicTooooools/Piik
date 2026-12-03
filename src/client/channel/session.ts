@@ -829,15 +829,13 @@ export class ChannelSession {
         && canRead(publication.roomId) && !freshBindings.has(publication.roomId)))),
     });
     for (const [id, waiting] of this.following.waitingSources()) {
-      const next = state.watchActivities.find(activity => activity.id === id);
-      const joined = state.watchSubscriptions.some(sub => sub.id === id);
-      const player = this.watchPlayer(id);
-      if (!next || !canFollow(waiting.roomId) || (!joined && previous?.watchSubscriptions.some(sub => sub.id === id))
-        || waiting.browser && joined && player) {
-        this.following.stopWaiting(id, waiting);
+      if (this.following.settleWait(id, waiting, state, previous)) {
         this.patch({});
         continue;
       }
+      const next = state.watchActivities.find(activity => activity.id === id)!;
+      const joined = state.watchSubscriptions.some(sub => sub.id === id);
+      const player = this.watchPlayer(id);
       if (nextWatches.includes(next) || restoring && !player && (waiting.browser || !joined)) {
         const socket = this.socket;
         const opening = waiting.browser ? this.openWatchVideo(id, waiting.preference, true) : this.request({ type: "join_watch", roomId: waiting.roomId, id, mode: "direct" }, undefined, waiting.roomId);
@@ -861,10 +859,8 @@ export class ChannelSession {
     }
     for (const [id, follow] of this.following.entries()) {
       const player = this.watchPlayer(id);
-      if (player) { if (follow.routes) void this.followWatchFailure(id, player); }
-      else if (!state.watchActivities.some(activity => activity.id === id)) {
-        this.following.sourceGone(id);
-      }
+      if (player && follow.routes) void this.followWatchFailure(id, player);
+      else this.following.retireIfGone(id, state);
     }
     for (const next of nextScreens) {
       const socket = this.socket;
@@ -2419,8 +2415,9 @@ export class ChannelSession {
   }
   unwatch = async (publicationId: string): Promise<void> => {
     const watch = this.watching.get(publicationId);
-    const roomId = this.view.state?.publications.find(value => value.id === publicationId)?.roomId ?? this.following.current(publicationId)?.roomId;
-    const recovering = this.following.current(publicationId)?.confirmed?.recovering;
+    const intent = this.following.current(publicationId);
+    const roomId = this.view.state?.publications.find(value => value.id === publicationId)?.roomId ?? intent?.roomId;
+    const recovering = intent?.confirmed?.recovering;
     if (roomId) this.following.leave(publicationId, roomId);
     if (watch?.operation) {
       this.retireWatch(publicationId);
@@ -3355,8 +3352,8 @@ export class ChannelSession {
   private async leaveWatchResource(id: string): Promise<void> {
     const candidate = this.retirePendingWatchPlayer(id);
     const player = this.watchPlayer(id);
-    const waiting = this.following.waitingFor(id);
     const intent = this.following.current(id);
+    const waiting = intent?.state === "waiting" ? intent : undefined;
     const probingActivity = this.pendingActions.has(`watch-video:${id}`)
       ? this.roomSnapshot?.watchActivities.find(activity => activity.id === id) : undefined;
     if (player?.owner || (!waiting && !player && !candidate?.mode && !intent?.confirmed && !probingActivity)) return;
