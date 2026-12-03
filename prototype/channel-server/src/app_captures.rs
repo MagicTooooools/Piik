@@ -28,7 +28,13 @@ type Offer = (
 type Readiness = (Arc<whip::Permit>, Uuid, Result<ExternalLease>);
 type ExternalEnd = (Uuid, Uuid, Result<(), String>);
 
-type StartCompletion = (String, Uuid, AbortHandle, Result<CaptureResult>);
+type Preparation = (
+    String,
+    Uuid,
+    AbortHandle,
+    Result<(CaptureLease, VideoCodec)>,
+);
+type CommitCompletion = (String, Uuid, AbortHandle, Result<SourceLease>);
 type StopCompletion = (String, Uuid, Uuid, Result<()>);
 
 pub(super) struct PageCaptures<'a> {
@@ -49,7 +55,8 @@ enum Completion {
     Offered(Offer),
     Ready(Readiness),
     Ended(ExternalEnd),
-    Start(StartCompletion),
+    Prepared(Preparation),
+    Committed(CommitCompletion),
     Stop(StopCompletion),
     Observed(Uuid, Observation),
 }
@@ -168,7 +175,8 @@ impl<'a> PageCaptures<'a> {
             Completion::Ready(work) => self.finish_ready(work),
             Completion::Ended(work) => self.finish_end(work),
             Completion::Stop(stop) => self.finish_stop(stop),
-            Completion::Start(start) => self.finish_start(start),
+            Completion::Prepared(work) => self.finish_preparation(work),
+            Completion::Committed(work) => self.finish_commit(work),
             Completion::Observed(publication, observation) => self
                 .finish_observation(publication, observation)
                 .into_iter()
@@ -220,115 +228,92 @@ impl<'a> PageCaptures<'a> {
         }
     }
 
-    fn finish_start(
+    fn finish_preparation(
         &mut self,
-        (id, publication_id, request, result): StartCompletion,
+        (id, publication_id, request, result): Preparation,
     ) -> Vec<Value> {
-        let mut events = Vec::new();
-        let ended = (!request.is_aborted())
-            .then(|| {
-                let pending = self.publications.get(&publication_id)?.pending.as_ref()?;
-                if pending.kind != SourceKind::External {
-                    return None;
-                }
-                let CapturePhase::Committing(generation) = pending.phase else {
-                    return None;
-                };
-                self.external_page
-                    .resources
-                    .get(&generation)
-                    .is_some_and(|resource| resource.termination.result.is_some())
-                    .then_some(generation)
-            })
-            .flatten();
-        let mut initial_input = None;
-        let mut initial_audio = None;
-        let result = if request.is_aborted() {
-            // Stop already retired this request, including a completed
-            // future that had not yet been observed by the processor.
+        if request.is_aborted() {
             drop(result);
-            Err(anyhow!("capture_cancelled"))
-        } else {
-            match result {
-                Ok(CaptureResult::Prepared { lease, codec }) => {
-                    self.install_prepared(publication_id, lease, codec)
-                }
-                Ok(CaptureResult::Committed(SourceLease::Capture {
-                    mut lease,
-                    mut input_updates,
-                })) => {
-                    let retained = lease.retains_video();
-                    let capture = self
-                        .publications
-                        .get_mut(&publication_id)
-                        .expect("a live capture request owns its slot");
-                    if let Some(SourceLease::Capture {
-                        lease: previous,
-                        input_updates: previous_updates,
-                    }) = capture.active.as_mut()
-                    {
-                        if previous.producer_id() == lease.producer_id() {
-                            input_updates = previous_updates.take();
-                        }
-                        lease.adopt_previous(previous);
-                    }
-                    if let Some(state) = &lease.input_state {
-                        initial_input = Some(state.borrow().clone());
-                        if !retained {
-                            input_updates = Some(state.clone());
-                        }
-                    }
-                    if let Some(state) = lease.audio_state() {
-                        initial_audio = Some(state.borrow().clone());
-                    }
+            return vec![control_reply(id, Err(anyhow!("capture_cancelled")))];
+        }
+        let result =
+            result.and_then(|(lease, codec)| self.install_prepared(publication_id, lease, codec));
+        if result.is_err() {
+            self.publications
+                .get_mut(&publication_id)
+                .expect("a live capture request owns its slot")
+                .pending = None;
+        }
+        vec![control_reply(id, result)]
+    }
+
+    fn finish_commit(
+        &mut self,
+        (id, publication_id, request, result): CommitCompletion,
+    ) -> Vec<Value> {
+        if request.is_aborted() {
+            drop(result);
+            return vec![control_reply(id, Err(anyhow!("capture_cancelled")))];
+        }
+        let capture = self
+            .publications
+            .get_mut(&publication_id)
+            .expect("a live capture request owns its slot");
+        let pending = capture
+            .pending
+            .as_ref()
+            .expect("a live capture request owns its pending slot");
+        let ended = match (pending.kind, &pending.phase) {
+            (SourceKind::External, CapturePhase::Committing(generation)) => self
+                .external_page
+                .resources
+                .get(generation)
+                .is_some_and(|resource| resource.termination.result.is_some())
+                .then_some(*generation),
+            _ => None,
+        };
+
+        let (external_event, initial_audio, initial_input, result) = match result {
+            Ok(SourceLease::Capture {
+                lease,
+                input_updates,
+            }) => {
+                let (audio, input) = capture.install_native(lease, input_updates);
+                let closed = self
+                    .external_page
+                    .remove(publication_id)
+                    .then(|| external_input_event(publication_id, None, None, true, None));
+                (closed, audio, input, Ok(Value::Null))
+            }
+            Ok(SourceLease::External(lease)) => {
+                capture.pending = None;
+                capture.audio = None;
+                capture.active = Some(SourceLease::External(lease));
+                let event = capture.external_event(publication_id, false, false, None);
+                (Some(event), None, None, Ok(Value::Null))
+            }
+            Err(error) => {
+                let external = pending.kind == SourceKind::External;
+                let event = if ended.is_none() {
                     capture.pending = None;
-                    capture.active = Some(SourceLease::Capture {
-                        lease,
-                        input_updates,
-                    });
-                    if self.external_page.remove(publication_id) {
-                        events.push(external_input_event(publication_id, None, None, true, None));
-                    }
-                    Ok(Value::Null)
-                }
-                Ok(CaptureResult::Committed(SourceLease::External(lease))) => {
-                    let capture = self
-                        .publications
-                        .get_mut(&publication_id)
-                        .expect("a live capture request owns its slot");
-                    capture.pending = None;
-                    capture.audio = None;
-                    capture.active = Some(SourceLease::External(lease));
-                    let event = capture.external_event(publication_id, false, false, None);
-                    events.push(event);
-                    Ok(Value::Null)
-                }
-                Err(error) => Err(error),
+                    (external && self.external_page.permits.contains_key(&publication_id)).then(
+                        || {
+                            capture.external_event(
+                                publication_id,
+                                false,
+                                false,
+                                Some("external_input_failed"),
+                            )
+                        },
+                    )
+                } else {
+                    None
+                };
+                (event, None, None, Err(error))
             }
         };
-        if result.is_err() && !request.is_aborted() {
-            if let Some(capture) = self.publications.get_mut(&publication_id) {
-                let external = capture
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.kind == SourceKind::External);
-                if ended.is_none() {
-                    capture.pending = None;
-                }
-                if external
-                    && ended.is_none()
-                    && self.external_page.permits.contains_key(&publication_id)
-                {
-                    let event = capture.external_event(
-                        publication_id,
-                        false,
-                        false,
-                        Some("external_input_failed"),
-                    );
-                    events.push(event);
-                }
-            }
-        }
+        let mut events = Vec::new();
+        events.extend(external_event);
         // The commit reply lets the Browser expose the new selection and its
         // controls. Its mixer snapshot must already describe the selected source.
         if let Some(state) = initial_audio {
@@ -377,9 +362,8 @@ impl<'a> PageCaptures<'a> {
                     registration,
                 )
                 .await
-                .unwrap_or_else(|_| Err(anyhow!("capture_cancelled")))
-                .map(|(lease, codec)| CaptureResult::Prepared { lease, codec });
-                Completion::Start((id, publication_id, cancel, result))
+                .unwrap_or_else(|_| Err(anyhow!("capture_cancelled")));
+                Completion::Prepared((id, publication_id, cancel, result))
             }
             .boxed(),
         );
@@ -426,9 +410,8 @@ impl<'a> PageCaptures<'a> {
                     registration,
                 )
                 .await
-                .unwrap_or_else(|_| Err(anyhow!("capture_cancelled")))
-                .map(CaptureResult::Committed);
-                Completion::Start((id, publication_id, cancel, result))
+                .unwrap_or_else(|_| Err(anyhow!("capture_cancelled")));
+                Completion::Committed((id, publication_id, cancel, result))
             }
             .boxed(),
         );
@@ -872,14 +855,39 @@ impl CapturePhase {
         }
     }
 }
-enum CaptureResult {
-    Prepared {
-        lease: CaptureLease,
-        codec: VideoCodec,
-    },
-    Committed(SourceLease),
-}
 impl Capture {
+    fn install_native(
+        &mut self,
+        mut lease: CaptureLease,
+        mut input_updates: Option<watch::Receiver<SourceView>>,
+    ) -> (Option<SourceAudioState>, Option<SourceView>) {
+        let retained = lease.retains_video();
+        if let Some(SourceLease::Capture {
+            lease: previous,
+            input_updates: previous_updates,
+        }) = self.active.as_mut()
+        {
+            if previous.producer_id() == lease.producer_id() {
+                input_updates = previous_updates.take();
+            }
+            lease.adopt_previous(previous);
+        }
+        let initial_input = lease.input_state.as_ref().map(|state| {
+            let snapshot = state.borrow().clone();
+            if !retained {
+                input_updates = Some(state.clone());
+            }
+            snapshot
+        });
+        let initial_audio = lease.audio_state().map(|state| state.borrow().clone());
+        self.pending = None;
+        self.active = Some(SourceLease::Capture {
+            lease,
+            input_updates,
+        });
+        (initial_audio, initial_input)
+    }
+
     fn audio(&self) -> Option<&CaptureAudio> {
         self.audio.as_ref().map(|audio| &audio.mixer)
     }
