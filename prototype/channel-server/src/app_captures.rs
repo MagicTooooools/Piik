@@ -35,16 +35,10 @@ pub(super) struct PageCaptures<'a> {
     commands: mpsc::Sender<HostCommand>,
     inputs: &'a whip::Inputs,
     port: u16,
-    external_authorizations: FuturesUnordered<BoxFuture<'static, Authorization>>,
-    external_revocations: FuturesUnordered<BoxFuture<'static, (Uuid, Uuid)>>,
-    external_offers: FuturesUnordered<BoxFuture<'static, Offer>>,
-    external_ready: FuturesUnordered<BoxFuture<'static, Readiness>>,
-    external_ends: FuturesUnordered<BoxFuture<'static, ExternalEnd>>,
+    pending: FuturesUnordered<BoxFuture<'static, Completion>>,
     external_requests: mpsc::Sender<whip::Request>,
     external_page: whip::Page,
     external_queue: mpsc::Receiver<whip::Request>,
-    starts: FuturesUnordered<BoxFuture<'static, StartCompletion>>,
-    stops: FuturesUnordered<BoxFuture<'static, StopCompletion>>,
     publications: BTreeMap<Uuid, Capture>,
 }
 
@@ -139,16 +133,10 @@ impl<'a> PageCaptures<'a> {
             commands,
             inputs,
             port,
-            external_authorizations: FuturesUnordered::new(),
-            external_revocations: FuturesUnordered::new(),
-            external_offers: FuturesUnordered::new(),
-            external_ready: FuturesUnordered::new(),
-            external_ends: FuturesUnordered::new(),
+            pending: FuturesUnordered::new(),
             external_requests,
             external_page: whip::Page::default(),
             external_queue,
-            starts: FuturesUnordered::new(),
-            stops: FuturesUnordered::new(),
             publications: BTreeMap::new(),
         }
     }
@@ -166,14 +154,8 @@ impl<'a> PageCaptures<'a> {
                 .map(|(&id, capture)| observe(capture, id))
                 .collect();
             tokio::select! {
-                Some(work) = self.external_authorizations.next() => Completion::Authorized(work),
-                Some(work) = self.external_revocations.next() => Completion::Revoked(work),
+                Some(work) = self.pending.next() => work,
                 Some(work) = self.external_queue.recv() => Completion::Request(work),
-                Some(work) = self.external_offers.next() => Completion::Offered(work),
-                Some(work) = self.external_ready.next() => Completion::Ready(work),
-                Some(work) = self.external_ends.next() => Completion::Ended(work),
-                Some(stop) = self.stops.next() => Completion::Stop(stop),
-                Some(start) = self.starts.next() => Completion::Start(start),
                 Some((publication, observation)) = observations.next() => Completion::Observed(publication, observation),
                 else => std::future::pending().await,
             }
@@ -381,7 +363,7 @@ impl<'a> PageCaptures<'a> {
         let id = id.to_owned();
         let picker = picker.cloned();
         let commands = self.commands.clone();
-        self.starts.push(
+        self.pending.push(
             async move {
                 let result = Abortable::new(
                     prepare_capture(
@@ -397,7 +379,7 @@ impl<'a> PageCaptures<'a> {
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("capture_cancelled")))
                 .map(|(lease, codec)| CaptureResult::Prepared { lease, codec });
-                (id, publication_id, cancel, result)
+                Completion::Start((id, publication_id, cancel, result))
             }
             .boxed(),
         );
@@ -437,7 +419,7 @@ impl<'a> PageCaptures<'a> {
         pending.request = cancel.clone();
         let id = id.to_owned();
         let commands = self.commands.clone();
-        self.starts.push(
+        self.pending.push(
             async move {
                 let result = Abortable::new(
                     commit_capture(&commands, lease, replacing, lifetime),
@@ -446,7 +428,7 @@ impl<'a> PageCaptures<'a> {
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("capture_cancelled")))
                 .map(CaptureResult::Committed);
-                (id, publication_id, cancel, result)
+                Completion::Start((id, publication_id, cancel, result))
             }
             .boxed(),
         );
@@ -554,8 +536,9 @@ impl<'a> PageCaptures<'a> {
             CaptureEdit::Stop { successor_watch_id },
         )?;
         let id = id.to_owned();
-        self.stops
-            .push(async move { (id, publication_id, capture_id, stop.await) }.boxed());
+        self.pending.push(
+            async move { Completion::Stop((id, publication_id, capture_id, stop.await)) }.boxed(),
+        );
         Ok(())
     }
 

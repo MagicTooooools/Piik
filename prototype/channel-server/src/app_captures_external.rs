@@ -47,7 +47,7 @@ impl PageCaptures<'_> {
         let commands = self.commands.clone();
         let (cancel, registration) = self.begin_external(publication_id)?;
         let id = id.to_owned();
-        self.external_authorizations.push(
+        self.pending.push(
             async move {
                 let authority = Abortable::new(
                     async {
@@ -65,7 +65,7 @@ impl PageCaptures<'_> {
                 )
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("capture_cancelled")));
-                (id, publication_id, room_id, cancel, authority)
+                Completion::Authorized((id, publication_id, room_id, cancel, authority))
             }
             .boxed(),
         );
@@ -99,7 +99,7 @@ impl PageCaptures<'_> {
                 authority,
             );
             let watching = permit.clone();
-            self.external_revocations.push(
+            self.pending.push(
                 async move {
                     let mut authority = watching.authority.clone();
                     let mut cancelled = watching.cancelled();
@@ -107,7 +107,7 @@ impl PageCaptures<'_> {
                         _ = authority.retired() => {},
                         _ = cancelled.wait_for(|cancelled| *cancelled) => {},
                     }
-                    (watching.publication, watching.id)
+                    Completion::Revoked((watching.publication, watching.id))
                 }
                 .boxed(),
             );
@@ -178,7 +178,7 @@ impl PageCaptures<'_> {
                 let replaces = self.publications[&permit.publication]
                     .source()
                     .map(SourceLease::producer_id);
-                self.external_offers.push(
+                self.pending.push(
                     async move {
                         let mut response = response;
                         let result = whip::prepare(
@@ -190,7 +190,7 @@ impl PageCaptures<'_> {
                             &mut response,
                         )
                         .await;
-                        (permit, cancel, response, result)
+                        Completion::Offered((permit, cancel, response, result))
                     }
                     .boxed(),
                 );
@@ -250,22 +250,22 @@ impl PageCaptures<'_> {
                         termination: Default::default(),
                     },
                 );
-                self.external_ends.push(
+                self.pending.push(
                     async move {
-                        (
+                        Completion::Ended((
                             publication_id,
                             generation,
                             ended
                                 .await
                                 .unwrap_or_else(|_| Err("external_input_stopped".into())),
-                        )
+                        ))
                     }
                     .boxed(),
                 );
                 if response.send(Ok((generation, prepared.answer))).is_err() {
                     prepared.lease.stop();
                 }
-                self.external_ready.push(
+                self.pending.push(
                     async move {
                         let mut revoked = permit.cancelled();
                         let work = async {
@@ -276,7 +276,7 @@ impl PageCaptures<'_> {
                             result = Abortable::new(work, registration) => result.unwrap_or_else(|_| Err(anyhow!("capture_cancelled"))),
                             _ = revoked.wait_for(|value| *value) => Err(anyhow!("capture_cancelled")),
                         };
-                        (permit, generation, result)
+                        Completion::Ready((permit, generation, result))
                     }
                     .boxed(),
                 );
