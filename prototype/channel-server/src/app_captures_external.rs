@@ -1,6 +1,32 @@
 use super::*;
 
 impl PageCaptures<'_> {
+    fn begin_external(
+        &mut self,
+        publication: Uuid,
+    ) -> Result<(AbortHandle, futures_util::future::AbortRegistration)> {
+        let capture = self.publications.entry(publication).or_default();
+        capture.prepare(SourceKind::External, capture.audio_settings)
+    }
+
+    fn wait_for_external(
+        &mut self,
+        publication: Uuid,
+        generation: Uuid,
+    ) -> futures_util::future::AbortRegistration {
+        let (cancel, registration) = AbortHandle::new_pair();
+        let pending = self
+            .publications
+            .get_mut(&publication)
+            .unwrap()
+            .pending
+            .as_mut()
+            .unwrap();
+        pending.request = cancel;
+        pending.phase = CapturePhase::WaitingForExternal(generation);
+        registration
+    }
+
     pub(in crate::app) fn prepare_external_input(
         &mut self,
         id: &str,
@@ -19,9 +45,7 @@ impl PageCaptures<'_> {
             return Ok(Some(permit.descriptor(self.port)));
         }
         let commands = self.commands.clone();
-        let capture = self.publications.entry(publication_id).or_default();
-        let (cancel, registration) =
-            capture.prepare(SourceKind::External, capture.audio_settings)?;
+        let (cancel, registration) = self.begin_external(publication_id)?;
         let id = id.to_owned();
         self.external_authorizations.push(
             async move {
@@ -146,14 +170,14 @@ impl PageCaptures<'_> {
                     return Vec::new();
                 }
                 let commands = self.commands.clone();
-                let capture = self.publications.entry(permit.publication).or_default();
-                let Ok((cancel, registration)) =
-                    capture.prepare(SourceKind::External, capture.audio_settings)
+                let Ok((cancel, registration)) = self.begin_external(permit.publication)
                 else {
                     let _ = response.send(Err(StatusCode::CONFLICT));
                     return Vec::new();
                 };
-                let replaces = capture.source().map(SourceLease::producer_id);
+                let replaces = self.publications[&permit.publication]
+                    .source()
+                    .map(SourceLease::producer_id);
                 self.external_offers.push(
                     async move {
                         let mut response = response;
@@ -212,16 +236,7 @@ impl PageCaptures<'_> {
         match prepared {
             Ok(mut prepared) => {
                 let generation = prepared.lease.id;
-                let (cancel, registration) = AbortHandle::new_pair();
-                let pending = self
-                    .publications
-                    .get_mut(&publication_id)
-                    .unwrap()
-                    .pending
-                    .as_mut()
-                    .unwrap();
-                pending.request = cancel.clone();
-                pending.phase = CapturePhase::WaitingForExternal(generation);
+                let registration = self.wait_for_external(publication_id, generation);
                 let ended = prepared
                     .lease
                     .ended
@@ -261,26 +276,21 @@ impl PageCaptures<'_> {
                             result = Abortable::new(work, registration) => result.unwrap_or_else(|_| Err(anyhow!("capture_cancelled"))),
                             _ = revoked.wait_for(|value| *value) => Err(anyhow!("capture_cancelled")),
                         };
-                        (permit, generation, cancel, result)
+                        (permit, generation, result)
                     }
                     .boxed(),
                 );
             }
             Err(error) => {
-                if let Some(capture) = self.publications.get_mut(&publication_id) {
-                    capture.pending = None;
-                }
+                let capture = self.publications.get_mut(&publication_id).unwrap();
+                capture.pending = None;
                 let _ = response.send(Err(StatusCode::UNPROCESSABLE_ENTITY));
                 let reason = error.to_string();
                 let retired = reason == "room_unavailable";
                 if retired {
                     self.external_page.remove(publication_id);
                 }
-                let event = self
-                    .publications
-                    .get(&publication_id)
-                    .unwrap()
-                    .external_event(publication_id, false, retired, Some(&reason));
+                let event = capture.external_event(publication_id, false, retired, Some(&reason));
                 return vec![event];
             }
         }
@@ -290,7 +300,7 @@ impl PageCaptures<'_> {
 
     pub(super) fn finish_ready(
         &mut self,
-        (permit, generation, cancel, result): Readiness,
+        (permit, generation, result): Readiness,
     ) -> Vec<Value> {
         let publication_id = permit.publication;
         let Some(capture) = self.publications.get_mut(&publication_id) else {
@@ -301,7 +311,7 @@ impl PageCaptures<'_> {
             drop(result);
             return Vec::new();
         };
-        if cancel.is_aborted() || permit.stopped() {
+        if permit.stopped() {
             capture.pending = None;
             drop(result);
             return Vec::new();
@@ -343,14 +353,218 @@ impl PageCaptures<'_> {
         resource.termination.finish(ended);
         if self
             .publications
-            .get_mut(&publication_id)
-            .and_then(|capture| capture.pending_for(generation))
-            .is_some_and(|pending| matches!(pending.phase, CapturePhase::Committing(_)))
+            .get(&publication_id)
+            .and_then(|capture| capture.pending.as_ref())
+            .is_some_and(
+                |pending| matches!(pending.phase, CapturePhase::Committing(id) if id == generation),
+            )
         {
             return Vec::new();
         }
         self.retire_external(publication_id, generation)
             .into_iter()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whip::{prepare, Inputs};
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn old_external_ready_and_end_cannot_retire_the_successor_pending_source() {
+        let inputs = whip::Inputs::default();
+        let mut captures = PageCaptures::new(mpsc::channel(1).0, &inputs, 0);
+        let publication = Uuid::new_v4();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        captures.begin_external(publication).unwrap();
+        let old = captures.wait_for_external(publication, first).handle();
+        captures.cancel_external_input(publication);
+        captures.begin_external(publication).unwrap();
+        let current = captures.wait_for_external(publication, second).handle();
+        let capture = captures.publications.get_mut(&publication).unwrap();
+        assert!(old.is_aborted());
+        assert!(capture.pending_for(first).is_none());
+        assert!(!capture.retire_producer(first));
+        assert_eq!(
+            capture.pending.as_ref().unwrap().phase.candidate_id(),
+            Some(second)
+        );
+        assert!(!current.is_aborted());
+        assert!(capture.retire_producer(second));
+        assert!(current.is_aborted());
+        assert!(capture.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn offer_preparation_retires_when_its_page_permit_or_http_caller_cancels() {
+        for cause in ["page", "permit", "http"] {
+            let (snapshot, observed) = watch::channel(None);
+            let publication = Uuid::new_v4();
+            let (requests, _queue) = mpsc::channel(1);
+            let inputs = Inputs::default();
+            let permit = inputs.permit(
+                publication,
+                "owned-room".into(),
+                requests,
+                piik_channel_native::peer::InputAuthority {
+                    scope: piik_channel_native::peer::CaptureScope {
+                        publication_id: publication,
+                        room_id: "owned-room".into(),
+                        binding_id: Uuid::new_v4(),
+                    },
+                    snapshot: observed,
+                },
+            );
+            let (commands, mut native) = mpsc::channel(1);
+            let (response, http) = oneshot::channel();
+            let mut http = Some(http);
+            let mut captures = PageCaptures::new(commands.clone(), &inputs, 0);
+            captures
+                .external_page
+                .permits
+                .insert(publication, permit.clone());
+            let (_cancel, registration) = captures.begin_external(publication).unwrap();
+            let source = permit.clone();
+            let work = tokio::spawn(async move {
+                let mut response = response;
+                prepare(
+                    &source,
+                    commands,
+                    "owned-offer".into(),
+                    None,
+                    registration,
+                    &mut response,
+                )
+                .await
+            });
+            let HostCommand::PrepareExternal(pending) = native.recv().await.unwrap() else {
+                panic!("expected Native external preparation")
+            };
+            assert!(!pending.result.is_closed());
+            match cause {
+                "page" => {
+                    let event = captures.cancel_external_input(publication).unwrap();
+                    assert_eq!(event["state"], "closed");
+                    assert!(!captures.external_page.permits.contains_key(&publication));
+                }
+                "permit" => permit.revoke(),
+                "http" => {
+                    drop(http.take());
+                }
+                _ => unreachable!(),
+            }
+            let result = timeout(Duration::from_secs(1), work)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                "capture_cancelled",
+                "{cause}"
+            );
+            assert!(
+                pending.result.is_closed(),
+                "{cause} must cancel Native's pending preparation result"
+            );
+            assert_eq!(*permit.cancelled().borrow(), cause != "http");
+            drop(snapshot);
+        }
+    }
+
+    #[test]
+    fn cancelling_external_waiting_or_first_frame_retires_the_permit_not_the_next_candidate() {
+        for first_frame in [false, true] {
+            let publication = Uuid::new_v4();
+            let binding = Uuid::new_v4();
+            let state: piik_channel_core::wire::Snapshot = serde_json::from_value(json!({
+                "channel":{"id":Uuid::new_v4(),"name":"Owned fixture","icon":"couch","ownerId":null,"userCount":1,"historyWindow":100,
+                    "hostingMode":"lightweight","roomCreationPolicy":"ordinary","askUnnamedMemberName":false,"managedRoomIds":[],
+                    "rooms":[{"id":"room","name":"Room","icon":"couch","creatorId":Uuid::new_v4(),"access":"private","hidden":false,
+                        "hasPassword":false,"voiceBitrate":64000,"relayCapacity":2,"relayOverride":null,"can":["read"],"available":true,"reading":false,
+                        "lastMessageSeq":0,"participantSessionIds":[],"fileActivity":[],"capabilities":{"attachments":true},
+                        "delivery":{"hostSessionId":Uuid::new_v4(),"bindingId":binding}}]},
+                "files":[],"users":[],"sessions":[],"publications":[],"voice":[],"subscriptions":[],"pairs":[],"iceServers":[],
+                "watchActivities":[],"watchSubscriptions":[],"watchBytes":[]
+            })).unwrap();
+            let (_snapshot, observed) = watch::channel(Some(state));
+            let inputs = Inputs::default();
+            let (requests, _queue) = mpsc::channel(1);
+            let permit = inputs.permit(
+                publication,
+                "room".into(),
+                requests,
+                piik_channel_native::peer::InputAuthority {
+                    scope: piik_channel_native::peer::CaptureScope {
+                        publication_id: publication,
+                        room_id: "room".into(),
+                        binding_id: binding,
+                    },
+                    snapshot: observed,
+                },
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {}", permit.descriptor(0)["token"].as_str().unwrap())
+                    .parse()
+                    .unwrap(),
+            );
+            assert!(inputs.authorized(permit.id, &headers).is_some());
+            let mut captures = PageCaptures::new(mpsc::channel(1).0, &inputs, 0);
+            captures
+                .external_page
+                .permits
+                .insert(publication, permit.clone());
+            let previous = Uuid::new_v4();
+            let cancelled = first_frame.then(|| {
+                captures.begin_external(publication).unwrap();
+                captures.wait_for_external(publication, previous).handle()
+            });
+            let audio_settings = SourceAudioSettings {
+                bitrate: 96_000,
+                gain: 0.5,
+            };
+            captures
+                .publications
+                .entry(publication)
+                .or_default()
+                .audio_settings = audio_settings;
+            let event = captures.cancel_external_input(publication).unwrap();
+            assert_eq!(
+                event,
+                external_input_event(publication, None, None, true, None)
+            );
+            let capture = captures.publications.get_mut(&publication).unwrap();
+            assert!(capture.pending.is_none());
+            assert_eq!(capture.audio_settings, audio_settings);
+            assert!(cancelled.is_none_or(|request| request.is_aborted()));
+            assert!(
+                inputs.authorized(permit.id, &headers).is_none(),
+                "late offers must lose their original permit"
+            );
+            assert!(!captures.external_page.permits.contains_key(&publication));
+
+            let next = Uuid::new_v4();
+            captures.begin_external(publication).unwrap();
+            let current = captures.wait_for_external(publication, next).handle();
+            let capture = captures.publications.get_mut(&publication).unwrap();
+            assert!(
+                capture.pending_for(previous).is_none(),
+                "late readiness cannot install the cancelled source"
+            );
+            assert!(
+                !capture.retire_producer(previous),
+                "late end cannot retire the successor"
+            );
+            assert!(!current.is_aborted());
+            assert_eq!(
+                capture.pending.as_ref().unwrap().phase.candidate_id(),
+                Some(next)
+            );
+        }
     }
 }

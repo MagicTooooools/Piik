@@ -25,7 +25,7 @@ type Offer = (
     oneshot::Sender<Result<(Uuid, String), StatusCode>>,
     Result<piik_channel_native::peer::PreparedExternal>,
 );
-type Readiness = (Arc<whip::Permit>, Uuid, AbortHandle, Result<ExternalLease>);
+type Readiness = (Arc<whip::Permit>, Uuid, Result<ExternalLease>);
 type ExternalEnd = (Uuid, Uuid, Result<(), String>);
 
 type StartCompletion = (String, Uuid, AbortHandle, Result<CaptureResult>);
@@ -37,15 +37,15 @@ pub(super) struct PageCaptures<'a> {
     port: u16,
     external_authorizations: FuturesUnordered<BoxFuture<'static, Authorization>>,
     external_revocations: FuturesUnordered<BoxFuture<'static, (Uuid, Uuid)>>,
-    external_queue: mpsc::Receiver<whip::Request>,
     external_offers: FuturesUnordered<BoxFuture<'static, Offer>>,
     external_ready: FuturesUnordered<BoxFuture<'static, Readiness>>,
     external_ends: FuturesUnordered<BoxFuture<'static, ExternalEnd>>,
     external_requests: mpsc::Sender<whip::Request>,
-    pub(super) external_page: whip::Page,
+    external_page: whip::Page,
+    external_queue: mpsc::Receiver<whip::Request>,
     starts: FuturesUnordered<BoxFuture<'static, StartCompletion>>,
     stops: FuturesUnordered<BoxFuture<'static, StopCompletion>>,
-    pub(super) publications: BTreeMap<Uuid, Capture>,
+    publications: BTreeMap<Uuid, Capture>,
 }
 
 enum Completion {
@@ -89,7 +89,7 @@ async fn observe_native(
     input_updates: &mut Option<watch::Receiver<SourceView>>,
 ) -> Observation {
     tokio::select! {
-        result = receive(&mut lease.ended) => Observation::Ended(lease.producer_id(), result),
+        result = receive(&mut lease.ended) => Observation::Ended(lease.id, result),
         state = changed(input_updates) => match state {
             Some(state) if !lease.is_stopped() => Observation::Input(state),
             _ => { *input_updates = None; Observation::Ignored }
@@ -141,19 +141,24 @@ impl<'a> PageCaptures<'a> {
             port,
             external_authorizations: FuturesUnordered::new(),
             external_revocations: FuturesUnordered::new(),
-            external_queue,
             external_offers: FuturesUnordered::new(),
             external_ready: FuturesUnordered::new(),
             external_ends: FuturesUnordered::new(),
             external_requests,
             external_page: whip::Page::default(),
+            external_queue,
             starts: FuturesUnordered::new(),
             stops: FuturesUnordered::new(),
             publications: BTreeMap::new(),
         }
     }
 
-    pub(super) async fn next(&mut self) -> Vec<Value> {
+    pub(super) fn next(&mut self) -> impl Future<Output = Vec<Value>> + use<'_, 'a> {
+        self.publications.retain(|_, capture| capture.pending.is_some() || capture.active.is_some());
+        self.next_completion()
+    }
+
+    async fn next_completion(&mut self) -> Vec<Value> {
         let completion = {
             let mut observations: FuturesUnordered<_> = self
                 .publications
@@ -226,16 +231,9 @@ impl<'a> PageCaptures<'a> {
             Observation::AudioError => {
                 Some(json!({"type":"capture_audio_failed","publicationId":publication}))
             }
-            Observation::Ended(producer, result) => {
-                let current = capture
-                    .active
-                    .as_ref()
-                    .map(|lease| (lease.producer_id(), lease.id()));
-                let event = capture_end_event(publication, producer, current, result);
-                if event.is_some() {
-                    capture.active = None;
-                }
-                event
+            Observation::Ended(capture_id, result) => {
+                capture.active = None;
+                Some(capture_end_event(publication, capture_id, result))
             }
         }
     }
@@ -591,7 +589,7 @@ impl<'a> PageCaptures<'a> {
         publication.and_then(|id| self.retire_page_capture(id))
     }
 
-    pub(super) fn retire_external(&mut self, publication: Uuid, generation: Uuid) -> Option<Value> {
+    fn retire_external(&mut self, publication: Uuid, generation: Uuid) -> Option<Value> {
         let mut resource = self.external_page.resources.remove(&generation)?;
         let ended = resource.termination.result.take()?;
         let capture = self.publications.get_mut(&publication)?;
@@ -631,7 +629,10 @@ impl<'a> PageCaptures<'a> {
             {
                 capture.pending = None;
             }
-            capture.source().and_then(SourceLease::external_identity)
+            capture
+                .active
+                .as_ref()
+                .and_then(SourceLease::external_identity)
         });
         if active.is_some() {
             Some(external_input_event(publication, active, None, false, None))
@@ -804,13 +805,13 @@ struct PublicationAudio {
 }
 
 #[derive(Default)]
-pub(super) struct Capture {
-    pub(super) active: Option<SourceLease>,
-    pub(super) pending: Option<PendingCapture>,
+struct Capture {
+    active: Option<SourceLease>,
+    pending: Option<PendingCapture>,
     audio: Option<PublicationAudio>,
-    pub(super) audio_settings: SourceAudioSettings,
+    audio_settings: SourceAudioSettings,
 }
-pub(super) enum SourceLease {
+enum SourceLease {
     Capture {
         lease: CaptureLease,
         input_updates: Option<watch::Receiver<SourceView>>,
@@ -818,31 +819,31 @@ pub(super) enum SourceLease {
     External(ExternalLease),
 }
 impl SourceLease {
-    pub(super) fn external_identity(&self) -> Option<(Uuid, Uuid)> {
+    fn external_identity(&self) -> Option<(Uuid, Uuid)> {
         match self {
             Self::External(lease) if !lease.is_stopped() => Some((lease.id, lease.session_id)),
             _ => None,
         }
     }
-    pub(super) fn id(&self) -> Uuid {
+    fn id(&self) -> Uuid {
         match self {
             Self::Capture { lease, .. } => lease.id,
             Self::External(lease) => lease.id,
         }
     }
-    pub(super) fn producer_id(&self) -> Uuid {
+    fn producer_id(&self) -> Uuid {
         match self {
             Self::Capture { lease, .. } => lease.producer_id(),
             Self::External(lease) => lease.id,
         }
     }
-    pub(super) fn is_stopped(&self) -> bool {
+    fn is_stopped(&self) -> bool {
         match self {
             Self::Capture { lease, .. } => lease.is_stopped(),
             Self::External(lease) => lease.is_stopped(),
         }
     }
-    pub(super) fn scope(&self) -> &piik_channel_native::peer::CaptureScope {
+    fn scope(&self) -> &piik_channel_native::peer::CaptureScope {
         match self {
             Self::Capture { lease, .. } => &lease.scope,
             Self::External(lease) => &lease.scope,
@@ -856,16 +857,16 @@ impl SourceLease {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SourceKind {
+enum SourceKind {
     Capture,
     External,
 }
-pub(super) struct PendingCapture {
-    pub(super) kind: SourceKind,
-    pub(super) request: AbortHandle,
-    pub(super) phase: CapturePhase,
+struct PendingCapture {
+    kind: SourceKind,
+    request: AbortHandle,
+    phase: CapturePhase,
 }
-pub(super) enum CapturePhase {
+enum CapturePhase {
     Preparing,
     WaitingForExternal(Uuid),
     Prepared(SourceLease),
@@ -873,7 +874,7 @@ pub(super) enum CapturePhase {
     Committing(Uuid),
 }
 impl CapturePhase {
-    pub(super) fn candidate_id(&self) -> Option<Uuid> {
+    fn candidate_id(&self) -> Option<Uuid> {
         match self {
             Self::Preparing => None,
             Self::WaitingForExternal(id) | Self::Committing(id) => Some(*id),
@@ -881,7 +882,7 @@ impl CapturePhase {
         }
     }
 
-    pub(super) fn prepared(&self) -> Option<&SourceLease> {
+    fn prepared(&self) -> Option<&SourceLease> {
         match self {
             Self::Prepared(lease) => Some(lease),
             _ => None,
@@ -900,12 +901,12 @@ impl Capture {
         self.audio.as_ref().map(|audio| &audio.mixer)
     }
 
-    pub(super) fn pending_for(&mut self, producer: Uuid) -> Option<&mut PendingCapture> {
+    fn pending_for(&mut self, producer: Uuid) -> Option<&mut PendingCapture> {
         self.pending
             .as_mut()
             .filter(|pending| pending.phase.candidate_id() == Some(producer))
     }
-    pub(super) fn retire_producer(&mut self, producer: Uuid) -> bool {
+    fn retire_producer(&mut self, producer: Uuid) -> bool {
         let active = self
             .active
             .as_ref()
@@ -919,7 +920,7 @@ impl Capture {
         }
         active || pending
     }
-    pub(super) fn external_event(
+    fn external_event(
         &self,
         publication: Uuid,
         prepared: bool,
@@ -943,13 +944,13 @@ impl Capture {
             error,
         )
     }
-    pub(super) fn lease(&self) -> Option<&CaptureLease> {
+    fn lease(&self) -> Option<&CaptureLease> {
         self.source().and_then(SourceLease::capture)
     }
-    pub(super) fn source(&self) -> Option<&SourceLease> {
+    fn source(&self) -> Option<&SourceLease> {
         self.active.as_ref().filter(|lease| !lease.is_stopped())
     }
-    pub(super) fn prepare(
+    fn prepare(
         &mut self,
         kind: SourceKind,
         settings: SourceAudioSettings,
@@ -991,14 +992,10 @@ impl Drop for PendingCapture {
 
 fn capture_end_event(
     publication_id: Uuid,
-    producer_id: Uuid,
-    current: Option<(Uuid, Uuid)>,
+    capture_id: Uuid,
     result: Option<Result<(), String>>,
-) -> Option<Value> {
-    let (_, capture_id) = current.filter(|(current, _)| *current == producer_id)?;
-    Some(
-        json!({"type":"capture_ended","publicationId":publication_id,"captureId":capture_id,"failed":result.is_some_and(|result| result.is_err())}),
-    )
+) -> Value {
+    json!({"type":"capture_ended","publicationId":publication_id,"captureId":capture_id,"failed":result.is_some_and(|result| result.is_err())})
 }
 
 pub(super) async fn prepare_capture(
@@ -1132,87 +1129,28 @@ mod tests {
                 .to_string(),
             "capture_unavailable"
         );
-        captures
-            .publications
-            .retain(|_, capture| capture.pending.is_some() || capture.active.is_some());
+        drop(captures.next());
         assert!(captures.publications.is_empty());
-    }
-
-    #[cfg(feature = "capture")]
-    #[test]
-    fn old_external_ready_and_end_cannot_retire_the_successor_pending_source() {
-        let mut capture = Capture::default();
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-        let (old, _) = capture
-            .prepare(SourceKind::External, SourceAudioSettings::default())
-            .unwrap();
-        capture.pending.as_mut().unwrap().phase = CapturePhase::WaitingForExternal(first);
-        capture.pending = None;
-        let (current, _) = capture
-            .prepare(SourceKind::External, SourceAudioSettings::default())
-            .unwrap();
-        capture.pending.as_mut().unwrap().phase = CapturePhase::WaitingForExternal(second);
-        assert!(old.is_aborted());
-        assert!(capture.pending_for(first).is_none());
-        assert!(!capture.retire_producer(first));
-        assert_eq!(
-            capture.pending.as_ref().unwrap().phase.candidate_id(),
-            Some(second)
-        );
-        assert!(!current.is_aborted());
-        assert!(capture.retire_producer(second));
-        assert!(current.is_aborted());
-        assert!(capture.pending.is_none());
     }
 
     #[cfg(feature = "capture")]
     #[tokio::test]
     async fn capture_completion_follows_the_active_producer_and_current_lease() {
         let publication = Uuid::new_v4();
-        let producer = Uuid::new_v4();
         let audio_replacement = Uuid::new_v4();
         let (finished, ended) = oneshot::channel();
-        let mut completions = FuturesUnordered::new();
-        completions.push(async move { (producer, ended.await.ok()) });
         finished
             .send(Err("private codec failure".to_owned()))
             .unwrap();
-        let (completed, result) = completions.next().await.unwrap();
         assert_eq!(
-            capture_end_event(
-                publication,
-                completed,
-                Some((producer, audio_replacement)),
-                result
-            ),
-            Some(json!({
+            capture_end_event(publication, audio_replacement, ended.await.ok()),
+            json!({
                 "type":"capture_ended", "publicationId":publication, "captureId":audio_replacement, "failed":true,
-            }))
+            })
         );
-        assert!(capture_end_event(
-            publication,
-            producer,
-            Some((Uuid::new_v4(), Uuid::new_v4())),
-            Some(Err("retired codec".into()))
-        )
-        .is_none());
-        assert!(capture_end_event(
-            publication,
-            producer,
-            None,
-            Some(Err("stopped codec".into()))
-        )
-        .is_none());
         for result in [Some(Ok(())), None] {
             assert_eq!(
-                capture_end_event(
-                    publication,
-                    producer,
-                    Some((producer, audio_replacement)),
-                    result
-                )
-                .unwrap()["failed"],
+                capture_end_event(publication, audio_replacement, result)["failed"],
                 false
             );
         }
