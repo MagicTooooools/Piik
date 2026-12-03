@@ -18,6 +18,10 @@ mod sites;
 #[path = "app_tunnel.rs"]
 mod tunnel;
 
+#[path = "app_events.rs"]
+mod events;
+pub use events::ControlEvent;
+
 #[path = "app_voice_shortcuts.rs"]
 mod voice_shortcuts;
 #[path = "app_whip.rs"]
@@ -1553,8 +1557,10 @@ async fn connection(
                 }
             };
             pages.set_provider_ready(ready);
-            let initial = json!({"type":"native_preparation", "attempts": &*preparation.borrow_and_update()});
-            send_control(&mut writer, initial).await?;
+            let initial = ControlEvent::NativePreparation {
+                attempts: preparation.borrow_and_update().clone(),
+            };
+            send_control(&mut writer, initial.into_value()).await?;
             let mut voice_shortcuts = app.voice_shortcuts.connect();
             let mut captures = PageCaptures::new(host.clone(), &app.external_inputs, app.port);
             let mut operations = FuturesUnordered::new();
@@ -1568,12 +1574,12 @@ async fn connection(
                 let message = tokio::select! {
                     _ = pages.overflowed() => return Ok::<_, anyhow::Error>("page_event_queue_full"),
                     Ok(()) = preparation.changed() => {
-                        let event = json!({"type":"native_preparation", "attempts": &*preparation.borrow_and_update()});
-                        send_control(&mut writer, event).await?;
+                        let event = ControlEvent::NativePreparation { attempts: preparation.borrow_and_update().clone() };
+                        send_control(&mut writer, event.into_value()).await?;
                         continue;
                     }
                     event = voice_shortcuts.next() => {
-                        timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
+                        send_control(&mut writer, event.into_value()).await?;
                         continue;
                     }
                     Some(event) = event_queue.recv() => {
@@ -2043,7 +2049,10 @@ async fn connection(
                                     let result = tokio::select! {
                                         result = &mut update => result,
                                         Ok(id) = ready => {
-                                            let _ = events.send(json!({"type":"picker_ready","requestId":request.id,"captureId":id})).await;
+                                            let _ = events.send(ControlEvent::PickerReady {
+                                                request_id: request.id.clone(),
+                                                capture_id: id,
+                                            }.into_value()).await;
                                             update.await
                                         }
                                     };

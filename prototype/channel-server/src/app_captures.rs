@@ -191,7 +191,10 @@ impl<'a> PageCaptures<'a> {
                 if state.is_none() {
                     capture.audio.as_mut().unwrap().updates = None;
                 }
-                state.map(|state| json!({"type":"capture_audio_state","publicationId":publication,"state":state}))
+                state.map(|state| ControlEvent::CaptureAudioState {
+                    publication_id: publication,
+                    state,
+                })
             }
             Observation::Ignored => None,
             Observation::Rebound(binding) => {
@@ -210,22 +213,29 @@ impl<'a> PageCaptures<'a> {
                 lease.input_state = binding.input_state;
                 *input_updates = lease.input_state.clone();
                 let destination = lease.scope.publication_id;
-                let event = json!({"type":"capture_rebound","previousPublicationId":publication,
-                    "publicationId":destination, "captureId":lease.id,"sessionId":lease.session_id,"roomId":lease.scope.room_id});
+                let event = ControlEvent::CaptureRebound {
+                    previous_publication_id: publication,
+                    publication_id: destination,
+                    capture_id: lease.id,
+                    session_id: lease.session_id,
+                    room_id: lease.scope.room_id.clone(),
+                };
                 self.publications.insert(destination, capture);
                 Some(event)
             }
-            Observation::Input(state) => {
-                Some(json!({"type":"input_state","publicationId":publication,"state":state}))
-            }
-            Observation::AudioError => {
-                Some(json!({"type":"capture_audio_failed","publicationId":publication}))
-            }
+            Observation::Input(state) => Some(ControlEvent::InputState {
+                publication_id: publication,
+                state,
+            }),
+            Observation::AudioError => Some(ControlEvent::CaptureAudioFailed {
+                publication_id: publication,
+            }),
             Observation::Ended(capture_id, result) => {
                 capture.active = None;
                 Some(capture_end_event(publication, capture_id, result))
             }
         }
+        .map(ControlEvent::into_value)
     }
 
     fn finish_preparation(
@@ -317,9 +327,13 @@ impl<'a> PageCaptures<'a> {
         // The commit reply lets the Browser expose the new selection and its
         // controls. Its mixer snapshot must already describe the selected source.
         if let Some(state) = initial_audio {
-            let event =
-                json!({"type":"capture_audio_state","publicationId":publication_id,"state":state});
-            events.push(event);
+            events.push(
+                ControlEvent::CaptureAudioState {
+                    publication_id,
+                    state,
+                }
+                .into_value(),
+            );
         }
         let response = control_reply(id, result);
         events.push(response);
@@ -327,8 +341,13 @@ impl<'a> PageCaptures<'a> {
             events.extend(self.retire_external(publication_id, generation));
         }
         if let Some(state) = initial_input {
-            let event = json!({"type":"input_state","publicationId":publication_id,"state":state});
-            events.push(event);
+            events.push(
+                ControlEvent::InputState {
+                    publication_id,
+                    state,
+                }
+                .into_value(),
+            );
         }
         events
     }
@@ -1000,12 +1019,16 @@ impl Drop for PendingCapture {
     }
 }
 
-fn capture_end_event(
+pub(super) fn capture_end_event(
     publication_id: Uuid,
     capture_id: Uuid,
     result: Option<Result<(), String>>,
-) -> Value {
-    json!({"type":"capture_ended","publicationId":publication_id,"captureId":capture_id,"failed":result.is_some_and(|result| result.is_err())})
+) -> ControlEvent {
+    ControlEvent::CaptureEnded {
+        publication_id,
+        capture_id,
+        failed: result.is_some_and(|result| result.is_err()),
+    }
 }
 
 pub(super) async fn prepare_capture(
@@ -1030,7 +1053,13 @@ pub(super) async fn prepare_capture(
     .map_err(anyhow::Error::msg)?;
     if let Some((events, request_id)) = picker {
         events
-            .send(json!({"type":"picker_ready","requestId":request_id,"captureId":lease.id}))
+            .send(
+                ControlEvent::PickerReady {
+                    request_id: request_id.to_owned(),
+                    capture_id: lease.id,
+                }
+                .into_value(),
+            )
             .await?;
     }
     lease.ready().await.map_err(|error| {
@@ -1153,14 +1182,14 @@ mod tests {
             .send(Err("private codec failure".to_owned()))
             .unwrap();
         assert_eq!(
-            capture_end_event(publication, audio_replacement, ended.await.ok()),
+            capture_end_event(publication, audio_replacement, ended.await.ok()).into_value(),
             json!({
                 "type":"capture_ended", "publicationId":publication, "captureId":audio_replacement, "failed":true,
             })
         );
         for result in [Some(Ok(())), None] {
             assert_eq!(
-                capture_end_event(publication, audio_replacement, result)["failed"],
+                capture_end_event(publication, audio_replacement, result).into_value()["failed"],
                 false
             );
         }
