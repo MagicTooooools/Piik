@@ -137,3 +137,10 @@ computer beyond the video boundary, so authorize people you trust.
 macOS requires Accessibility permission. Linux requires a supported desktop
 Portal and controls a selected screen rather than an application window.
 System-protected shortcuts and some games do not accept injected input.
+
+On Windows, a window running as administrator does not accept injected input
+from a program started normally. While such a window is active, remote clicks
+and keys do nothing; control continues once the Host switches to an ordinary
+window with their own mouse, without a new request. To control such windows,
+right-click Piik App and choose **Run as administrator**. The system's
+permission prompt (UAC) can only be answered by the Host.
