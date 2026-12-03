@@ -14,7 +14,7 @@ import { readWatchBytes, sameWatchByteSource } from "./watch-bytes";
 import { directWatchFormat } from "../../shared/watch-format";
 import { z } from "zod";
 import { WatchPlayer } from "./watch-playback";
-import { SourceFollowing } from "./source-following";
+import { canFollowInRoom, SourceFollowing } from "./source-following";
 import { Stage, captureSource, type BrowserPublication, type SourceSelection, type ScreenShare } from "./stage";
 import { HTMLVideoMedia, AppPageMedia, canReceivePeerWatch, createResourceWatchMedia, needsPeerWatchProbe, probeWatchHls, waitForWatchMedia, type WatchMedia } from "./watch-media";
 import { can, sharableWatchURL, type WatchActivity, type WatchPlayback, type WatchSource, type WatchMode, type WatchByteSource, type WatchFormat } from "./protocol";
@@ -766,36 +766,8 @@ export class ChannelSession {
       if (capture.admitted && !state.publications.some(publication => publication.id === id)) this.retireVoiceCapture(id);
     }
     this.voice.update(state);
-    const canFollow = (roomId: string) => state.channel.rooms.some(room => room.id === roomId && can(room, "read") && room.available);
-    this.following.confirmViewIntents(state);
-    const matchesPredecessor = (next: { roomId: string; userId: string; predecessor?: { kind: "screen" | "watch"; id: string } }) => {
-      const prior = next.predecessor && this.following.current(next.predecessor.id);
-      return prior?.roomId === next.roomId && prior.confirmed?.kind === next.predecessor?.kind && prior.confirmed?.userId === next.userId;
-    };
-    // A named predecessor never returns: a declined source that is neither present nor named is settled.
-    for (const [id, { roomId, state: kind }] of this.following.entries()) {
-      if (kind === "left" && canFollow(roomId) && !state.watchActivities.some(next => next.id === id || next.predecessor?.id === id)
-        && !state.publications.some(next => next.id === id || next.kind === "screen" && next.predecessor?.id === id)) this.following.unleave(id);
-    }
-    const left = (id: string) => this.following.current(id)?.state === "left";
-    const declined = (next: { id: string; predecessor?: { id: string } }) => left(next.id) || !!next.predecessor && left(next.predecessor.id);
-    const nextScreens = state.publications.filter(next => next.kind === "screen" && next.predecessor && matchesPredecessor(next) && canFollow(next.roomId) && !declined(next)
-      && !this.watching.has(next.id) && !state.subscriptions.includes(next.id));
-    const nextWatches = state.watchActivities.filter(next => next.predecessor && matchesPredecessor(next) && canFollow(next.roomId) && !declined(next)
-      && !this.watchPlayer(next.id) && !this.pendingWatchPlayer(next.id) && !this.following.waitingFor(next.id)
-      && !state.watchSubscriptions.some(sub => sub.id === next.id));
-    for (const next of [...nextScreens, ...nextWatches]) {
-      if ("predecessor" in next && next.predecessor) this.following.nameSuccessor(next.predecessor.id, next.id);
-    }
-    for (const next of nextWatches) {
-      const predecessor = next.predecessor!;
-      // The receiving method is the person's choice: carry it from the source this page watched, through any successor still pending.
-      const prior = [...this.following.waitingSources()].find(([id, waiting]) => id === predecessor.id || waiting.predecessor.id === predecessor.id)?.[1];
-      const source = this.following.current(predecessor.id);
-      const preference = prior ? prior.preference : source?.routes ? undefined : source?.preference;
-      const priorMode = prior?.priorMode ?? previous?.watchSubscriptions.find(sub => sub.id === predecessor.id)?.mode ?? source?.confirmed?.mode ?? "direct";
-      this.following.queueWait(next, preference, priorMode);
-    }
+    const canFollow = (roomId: string) => canFollowInRoom(state, roomId);
+    const { nextScreens, nextWatches, declined } = this.following.observeSnapshot(state, previous);
     if (restoring) {
       // A leave made offline never reached the room, which still names the successor.
       for (const next of state.watchActivities) {
