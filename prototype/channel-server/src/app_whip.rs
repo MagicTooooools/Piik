@@ -320,6 +320,7 @@ pub(super) async fn delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::captures::{CapturePhase, SourceKind};
 
     #[test]
     fn delete_acknowledges_a_generation_once_after_termination_in_either_order() {
@@ -350,7 +351,8 @@ mod tests {
             let (snapshot, observed) = watch::channel(None);
             let publication = Uuid::new_v4();
             let (requests, _queue) = mpsc::channel(1);
-            let permit = Inputs::default().permit(
+            let inputs = Inputs::default();
+            let permit = inputs.permit(
                 publication,
                 "owned-room".into(),
                 requests,
@@ -366,7 +368,7 @@ mod tests {
             let (commands, mut native) = mpsc::channel(1);
             let (response, http) = oneshot::channel();
             let mut http = Some(http);
-            let mut captures = PageCaptures::default();
+            let mut captures = PageCaptures::new(commands.clone(), &inputs, 0);
             captures
                 .external_page
                 .permits
@@ -459,7 +461,7 @@ mod tests {
                 format!("Bearer {}", permit.token).parse().unwrap(),
             );
             assert!(inputs.authorized(permit.id, &headers).is_some());
-            let mut captures = PageCaptures::default();
+            let mut captures = PageCaptures::new(mpsc::channel(1).0, &inputs, 0);
             captures
                 .external_page
                 .permits

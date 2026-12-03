@@ -9,11 +9,39 @@ use piik_channel_native::{
     },
 };
 
+#[path = "app_captures_external.rs"]
+mod external;
+
+type Authorization = (
+    String,
+    Uuid,
+    String,
+    AbortHandle,
+    Result<piik_channel_native::peer::InputAuthority>,
+);
+type Offer = (
+    Arc<whip::Permit>,
+    AbortHandle,
+    oneshot::Sender<Result<(Uuid, String), StatusCode>>,
+    Result<piik_channel_native::peer::PreparedExternal>,
+);
+type Readiness = (Arc<whip::Permit>, Uuid, AbortHandle, Result<ExternalLease>);
+type ExternalEnd = (Uuid, Uuid, Result<(), String>);
+
 type StartCompletion = (String, Uuid, AbortHandle, Result<CaptureResult>);
 type StopCompletion = (String, Uuid, Uuid, Result<()>);
 
-#[derive(Default)]
-pub(super) struct PageCaptures {
+pub(super) struct PageCaptures<'a> {
+    commands: mpsc::Sender<HostCommand>,
+    inputs: &'a whip::Inputs,
+    port: u16,
+    external_authorizations: FuturesUnordered<BoxFuture<'static, Authorization>>,
+    external_revocations: FuturesUnordered<BoxFuture<'static, (Uuid, Uuid)>>,
+    external_queue: mpsc::Receiver<whip::Request>,
+    external_offers: FuturesUnordered<BoxFuture<'static, Offer>>,
+    external_ready: FuturesUnordered<BoxFuture<'static, Readiness>>,
+    external_ends: FuturesUnordered<BoxFuture<'static, ExternalEnd>>,
+    external_requests: mpsc::Sender<whip::Request>,
     pub(super) external_page: whip::Page,
     starts: FuturesUnordered<BoxFuture<'static, StartCompletion>>,
     stops: FuturesUnordered<BoxFuture<'static, StopCompletion>>,
@@ -21,6 +49,12 @@ pub(super) struct PageCaptures {
 }
 
 enum Completion {
+    Authorized(Authorization),
+    Revoked((Uuid, Uuid)),
+    Request(whip::Request),
+    Offered(Offer),
+    Ready(Readiness),
+    Ended(ExternalEnd),
     Start(StartCompletion),
     Stop(StopCompletion),
     Observed(Uuid, Observation),
@@ -94,7 +128,31 @@ async fn observe(capture: &mut Capture, publication: Uuid) -> (Uuid, Observation
     (publication, observation)
 }
 
-impl PageCaptures {
+impl<'a> PageCaptures<'a> {
+    pub(super) fn new(
+        commands: mpsc::Sender<HostCommand>,
+        inputs: &'a whip::Inputs,
+        port: u16,
+    ) -> Self {
+        let (external_requests, external_queue) = mpsc::channel(8);
+        Self {
+            commands,
+            inputs,
+            port,
+            external_authorizations: FuturesUnordered::new(),
+            external_revocations: FuturesUnordered::new(),
+            external_queue,
+            external_offers: FuturesUnordered::new(),
+            external_ready: FuturesUnordered::new(),
+            external_ends: FuturesUnordered::new(),
+            external_requests,
+            external_page: whip::Page::default(),
+            starts: FuturesUnordered::new(),
+            stops: FuturesUnordered::new(),
+            publications: BTreeMap::new(),
+        }
+    }
+
     pub(super) async fn next(&mut self) -> Vec<Value> {
         let completion = {
             let mut observations: FuturesUnordered<_> = self
@@ -103,6 +161,12 @@ impl PageCaptures {
                 .map(|(&id, capture)| observe(capture, id))
                 .collect();
             tokio::select! {
+                Some(work) = self.external_authorizations.next() => Completion::Authorized(work),
+                Some(work) = self.external_revocations.next() => Completion::Revoked(work),
+                Some(work) = self.external_queue.recv() => Completion::Request(work),
+                Some(work) = self.external_offers.next() => Completion::Offered(work),
+                Some(work) = self.external_ready.next() => Completion::Ready(work),
+                Some(work) = self.external_ends.next() => Completion::Ended(work),
                 Some(stop) = self.stops.next() => Completion::Stop(stop),
                 Some(start) = self.starts.next() => Completion::Start(start),
                 Some((publication, observation)) = observations.next() => Completion::Observed(publication, observation),
@@ -110,6 +174,12 @@ impl PageCaptures {
             }
         };
         match completion {
+            Completion::Authorized(work) => self.finish_authorization(work),
+            Completion::Revoked(work) => self.finish_revocation(work),
+            Completion::Request(work) => self.finish_request(work),
+            Completion::Offered(work) => self.finish_offer(work),
+            Completion::Ready(work) => self.finish_ready(work),
+            Completion::Ended(work) => self.finish_end(work),
             Completion::Stop(stop) => self.finish_stop(stop),
             Completion::Start(start) => self.finish_start(start),
             Completion::Observed(publication, observation) => self
@@ -305,7 +375,6 @@ impl PageCaptures {
         room_id: String,
         options: CaptureOptions,
         audio_settings: SourceAudioSettings,
-        commands: &mpsc::Sender<HostCommand>,
         picker: Option<&mpsc::Sender<Value>>,
     ) -> Result<()> {
         let capture = self.publications.entry(publication_id).or_default();
@@ -313,7 +382,7 @@ impl PageCaptures {
         let replaces = capture.source().map(SourceLease::producer_id);
         let id = id.to_owned();
         let picker = picker.cloned();
-        let commands = commands.clone();
+        let commands = self.commands.clone();
         self.starts.push(
             async move {
                 let result = Abortable::new(
@@ -343,7 +412,6 @@ impl PageCaptures {
         publication_id: Uuid,
         capture_id: Uuid,
         lifetime: CaptureLifetime,
-        commands: &mpsc::Sender<HostCommand>,
     ) -> Result<()> {
         let capture = self
             .publications
@@ -370,7 +438,7 @@ impl PageCaptures {
         pending.request.abort();
         pending.request = cancel.clone();
         let id = id.to_owned();
-        let commands = commands.clone();
+        let commands = self.commands.clone();
         self.starts.push(
             async move {
                 let result = Abortable::new(
@@ -413,7 +481,6 @@ impl PageCaptures {
         &self,
         publication_id: Uuid,
         expected_capture: Option<Uuid>,
-        commands: &mpsc::Sender<HostCommand>,
         command: impl FnOnce(CaptureScope, Uuid, oneshot::Sender<Result<(), String>>) -> HostCommand
             + Send
             + 'static,
@@ -426,7 +493,7 @@ impl PageCaptures {
             .ok_or_else(|| anyhow!("capture_unavailable"))?;
         let scope = lease.scope().clone();
         let producer = lease.producer_id();
-        let commands = commands.clone();
+        let commands = self.commands.clone();
         Ok(async move {
             session::request(commands.reserve().await, |result| {
                 command(scope, producer, result)
@@ -441,12 +508,10 @@ impl PageCaptures {
         publication_id: Uuid,
         capture_id: Uuid,
         to_session_id: Uuid,
-        commands: &mpsc::Sender<HostCommand>,
     ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
         self.source_request(
             publication_id,
             Some(capture_id),
-            commands,
             move |scope, capture_id, result| {
                 HostCommand::TransferSource(TransferSource {
                     scope,
@@ -463,12 +528,10 @@ impl PageCaptures {
         publication_id: Uuid,
         expected_capture: Option<Uuid>,
         edit: CaptureEdit,
-        commands: &mpsc::Sender<HostCommand>,
     ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
         self.source_request(
             publication_id,
             expected_capture,
-            commands,
             move |scope, capture_id, result| {
                 HostCommand::EditCapture(EditCapture {
                     scope,
@@ -486,13 +549,11 @@ impl PageCaptures {
         publication_id: Uuid,
         capture_id: Uuid,
         successor_watch_id: Uuid,
-        commands: &mpsc::Sender<HostCommand>,
     ) -> Result<()> {
         let stop = self.edit(
             publication_id,
             Some(capture_id),
             CaptureEdit::Stop { successor_watch_id },
-            commands,
         )?;
         let id = id.to_owned();
         self.stops
@@ -623,7 +684,6 @@ impl PageCaptures {
         publication_id: Uuid,
         capture_id: Uuid,
         settings: Settings,
-        commands: &mpsc::Sender<HostCommand>,
     ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
         let lease = self
             .publications
@@ -631,7 +691,7 @@ impl PageCaptures {
             .and_then(Capture::lease)
             .filter(|lease| lease.id == capture_id)
             .ok_or_else(|| anyhow!("capture_unavailable"))?;
-        let commands = commands.clone();
+        let commands = self.commands.clone();
         let scope = lease.scope.clone();
         let producer = lease.producer_id();
         lease.configure_video(settings, async move {
@@ -1061,7 +1121,8 @@ mod tests {
             .is_err());
         assert_eq!(capture.audio_settings, muted);
         let publication = Uuid::new_v4();
-        let mut captures = PageCaptures::default();
+        let inputs = whip::Inputs::default();
+        let mut captures = PageCaptures::new(mpsc::channel(1).0, &inputs, 0);
         captures.publications.insert(publication, capture);
         captures.cancel_native(publication).unwrap();
         assert_eq!(
