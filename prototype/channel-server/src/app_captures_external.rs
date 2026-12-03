@@ -131,7 +131,7 @@ impl PageCaptures<'_> {
             return Vec::new();
         }
         self.external_page.remove(publication_id);
-        let event = external_input_event(publication_id, None, None, true, None);
+        let event = external_input_event(publication_id, None, None, true, None, None).into_value();
         vec![event]
     }
 
@@ -290,7 +290,8 @@ impl PageCaptures<'_> {
                 if retired {
                     self.external_page.remove(publication_id);
                 }
-                let event = capture.external_event(publication_id, false, retired, Some(&reason));
+                let event =
+                    capture.external_event(publication_id, false, retired, Some(&reason), None);
                 return vec![event];
             }
         }
@@ -319,7 +320,7 @@ impl PageCaptures<'_> {
         let event = match result {
             Ok(lease) if !lease.is_stopped() => {
                 pending.phase = CapturePhase::Prepared(SourceLease::External(lease));
-                capture.external_event(publication_id, true, false, None)
+                capture.external_event(publication_id, true, false, None, None)
             }
             // The producer ended after reporting readiness. Its terminal
             // result owns the error and retirement of this generation.
@@ -331,13 +332,12 @@ impl PageCaptures<'_> {
                 if retired {
                     self.external_page.remove(publication_id);
                 }
-                let event = capture.external_event(publication_id, false, retired, Some(&error));
-                match self.external_page.resources.get(&generation) {
-                    Some(resource) => {
-                        external_format_event(event, resource.control.unsupported_video_format())
-                    }
-                    None => event,
-                }
+                let format = self
+                    .external_page
+                    .resources
+                    .get(&generation)
+                    .and_then(|resource| resource.control.unsupported_video_format());
+                capture.external_event(publication_id, false, retired, Some(&error), format)
             }
         };
         vec![event]
@@ -536,7 +536,7 @@ mod tests {
             let event = captures.cancel_external_input(publication).unwrap().unwrap();
             assert_eq!(
                 event,
-                external_input_event(publication, None, None, true, None)
+                external_input_event(publication, None, None, true, None, None).into_value()
             );
             let capture = captures.publications.get_mut(&publication).unwrap();
             assert!(capture.pending.is_none());

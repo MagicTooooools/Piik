@@ -289,17 +289,16 @@ impl<'a> PageCaptures<'a> {
                 input_updates,
             }) => {
                 let (audio, input) = capture.install_native(lease, input_updates);
-                let closed = self
-                    .external_page
-                    .remove(publication_id)
-                    .then(|| external_input_event(publication_id, None, None, true, None));
+                let closed = self.external_page.remove(publication_id).then(|| {
+                    external_input_event(publication_id, None, None, true, None, None).into_value()
+                });
                 (closed, audio, input, Ok(Value::Null))
             }
             Ok(SourceLease::External(lease)) => {
                 capture.pending = None;
                 capture.audio = None;
                 capture.active = Some(SourceLease::External(lease));
-                let event = capture.external_event(publication_id, false, false, None);
+                let event = capture.external_event(publication_id, false, false, None, None);
                 (Some(event), None, None, Ok(Value::Null))
             }
             Err(error) => {
@@ -313,6 +312,7 @@ impl<'a> PageCaptures<'a> {
                                 false,
                                 false,
                                 Some("external_input_failed"),
+                                None,
                             )
                         },
                     )
@@ -550,10 +550,9 @@ impl<'a> PageCaptures<'a> {
     }
 
     pub(super) fn retire_page_capture(&mut self, publication_id: Uuid) -> Option<Value> {
-        let closed = self
-            .external_page
-            .remove(publication_id)
-            .then(|| external_input_event(publication_id, None, None, true, None));
+        let closed = self.external_page.remove(publication_id).then(|| {
+            external_input_event(publication_id, None, None, true, None, None).into_value()
+        });
         if let Some(capture) = self.publications.remove(&publication_id) {
             if let Some(CapturePhase::Committing(generation)) =
                 capture.pending.as_ref().map(|p| &p.phase)
@@ -599,13 +598,11 @@ impl<'a> PageCaptures<'a> {
         if retired {
             self.external_page.remove(publication);
         }
-        Some(external_format_event(
-            capture.external_event(
-                publication,
-                false,
-                retired,
-                ended.as_ref().err().map(String::as_str),
-            ),
+        Some(capture.external_event(
+            publication,
+            false,
+            retired,
+            ended.as_ref().err().map(String::as_str),
             resource.control.unsupported_video_format(),
         ))
     }
@@ -626,11 +623,11 @@ impl<'a> PageCaptures<'a> {
                 .and_then(SourceLease::external_identity)
         });
         Ok(if active.is_some() {
-            Some(external_input_event(publication, active, None, false, None))
+            Some(external_input_event(publication, active, None, false, None, None).into_value())
         } else {
-            self.external_page
-                .remove(publication)
-                .then(|| external_input_event(publication, None, None, true, None))
+            self.external_page.remove(publication).then(|| {
+                external_input_event(publication, None, None, true, None, None).into_value()
+            })
         })
     }
 
@@ -955,6 +952,7 @@ impl Capture {
         prepared: bool,
         closed: bool,
         error: Option<&str>,
+        format: Option<piik_channel_native::peer::UnsupportedVideoFormat>,
     ) -> Value {
         external_input_event(
             publication,
@@ -971,7 +969,9 @@ impl Capture {
                 .flatten(),
             closed,
             error,
+            format,
         )
+        .into_value()
     }
     fn lease(&self) -> Option<&CaptureLease> {
         self.source().and_then(SourceLease::capture)

@@ -19,7 +19,7 @@ mod sites;
 mod tunnel;
 
 #[path = "app_events.rs"]
-mod events;
+pub(crate) mod events;
 pub use events::ControlEvent;
 
 #[path = "app_voice_shortcuts.rs"]
@@ -1457,45 +1457,45 @@ enum Operation {
 }
 
 fn external_input_event(
-    publication: Uuid,
+    publication_id: Uuid,
     active: Option<(Uuid, Uuid)>,
     prepared: Option<(Uuid, Uuid)>,
     closed: bool,
     error: Option<&str>,
-) -> Value {
-    let (state, source) = if closed {
-        ("closed", None)
-    } else if prepared.is_some() {
-        ("prepared", prepared)
-    } else if active.is_some() {
-        ("live", active)
-    } else {
-        (if error.is_some() { "error" } else { "waiting" }, None)
+    format: Option<piik_channel_native::peer::UnsupportedVideoFormat>,
+) -> ControlEvent {
+    use events::{ExternalFailure, ExternalSource, ExternalState};
+    let source = |(capture_id, session_id)| ExternalSource {
+        capture_id,
+        session_id,
+        codec: piik_channel_native::capture::VideoCodec::H264,
     };
-    let mut event =
-        json!({"type":"external_input_state","publicationId":publication,"state":state});
-    if let Some((capture, session)) = source {
-        event["captureId"] = json!(capture);
-        event["sessionId"] = json!(session);
-        event["codec"] = json!("h264");
+    let state = if closed {
+        ExternalState::Closed
+    } else if let Some(id) = prepared {
+        ExternalState::Prepared(source(id))
+    } else if let Some(id) = active {
+        ExternalState::Live(source(id))
+    } else if error.is_some() {
+        ExternalState::Error
+    } else {
+        ExternalState::Waiting
+    };
+    let failure = error.map(|reason| match reason {
+        "room_unavailable" => ExternalFailure::RoomUnavailable,
+        "external_video_format_unsupported" => {
+            ExternalFailure::ExternalVideoFormatUnsupported { format }
+        }
+        "external_video_offer_unsupported" => ExternalFailure::ExternalVideoOfferUnsupported,
+        _ => ExternalFailure::ExternalInputFailed,
+    });
+    ControlEvent::ExternalInputState {
+        publication_id,
+        state,
+        failure,
     }
-    if let Some(error) = error {
-        event["error"] = json!(match error {
-            "room_unavailable" | "external_video_format_unsupported" | "external_video_offer_unsupported" => error,
-            _ => "external_input_failed",
-        });
-    }
-    event
 }
 
-fn external_format_event(mut event: Value, format: Option<piik_channel_native::peer::UnsupportedVideoFormat>) -> Value {
-    if event["error"] == "external_video_format_unsupported" {
-        if let Some(format) = format {
-            event["unsupportedVideoFormat"] = json!(format);
-        }
-    }
-    event
-}
 async fn connection(
     socket: WebSocket,
     app: &App,
@@ -4274,13 +4274,15 @@ mod tests {
             None,
             false,
             Some("external_input_failed"),
-        );
+            None,
+        )
+        .into_value();
         assert_eq!(event["state"], "live");
         assert_eq!(event["captureId"], json!(active.0));
         assert_eq!(event["sessionId"], json!(active.1));
         assert_eq!(event["error"], "external_input_failed");
         assert_eq!(
-            external_input_event(publication, None, None, false, None)["state"],
+            external_input_event(publication, None, None, false, None, None).into_value()["state"],
             "waiting"
         );
         for (reason, expected) in [
@@ -4291,11 +4293,13 @@ mod tests {
             ("external_video_offer_unsupported", "external_video_offer_unsupported"),
             ("private decoder detail", "external_input_failed"),
         ] {
-            let failed = external_input_event(publication, None, None, false, Some(reason));
+            let failed = external_input_event(publication, None, None, false, Some(reason), None)
+                .into_value();
             assert_eq!(failed["state"], "error");
             assert_eq!(failed["error"], expected);
         }
-        let closed = external_input_event(publication, Some(active), None, true, None);
+        let closed =
+            external_input_event(publication, Some(active), None, true, None, None).into_value();
         assert_eq!(closed["state"], "closed");
         assert!(closed.get("captureId").is_none());
     }
@@ -4307,13 +4311,27 @@ mod tests {
         let format = Some(piik_channel_native::peer::UnsupportedVideoFormat {
             codec: "h264", profile_idc: 110, constraint_flags: 0, level_idc: 52,
         });
-        let event = external_format_event(external_input_event(publication, Some(active), None, false,
-            Some("external_video_format_unsupported")), format);
+        let event = external_input_event(
+            publication,
+            Some(active),
+            None,
+            false,
+            Some("external_video_format_unsupported"),
+            format,
+        )
+        .into_value();
         assert_eq!(event["state"], "live");
         assert_eq!(event["captureId"], json!(active.0));
         assert_eq!(event["unsupportedVideoFormat"], json!({"codec":"h264","profileIdc":110,"constraintFlags":0,"levelIdc":52}));
-        let unrelated = external_format_event(external_input_event(publication, None, None, false,
-            Some("private decoder detail")), format);
+        let unrelated = external_input_event(
+            publication,
+            None,
+            None,
+            false,
+            Some("private decoder detail"),
+            format,
+        )
+        .into_value();
         assert_eq!(unrelated["error"], "external_input_failed");
         assert!(unrelated.get("unsupportedVideoFormat").is_none());
     }

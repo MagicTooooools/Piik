@@ -1,8 +1,9 @@
 use piik_channel_native::{
+    capture::VideoCodec,
     input::SourceView,
-    peer::{PreparationAttempt, SourceAudioState},
+    peer::{PreparationAttempt, SourceAudioState, UnsupportedVideoFormat},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -13,6 +14,36 @@ use uuid::Uuid;
     rename_all_fields = "camelCase"
 )]
 pub enum ControlEvent {
+    PageCandidates(CandidateCatalog),
+    PageSelectionLost {
+        page_id: Uuid,
+        candidate_id: Uuid,
+    },
+    PageSample {
+        page_id: Uuid,
+        candidate_id: Uuid,
+        event: MediaEvent,
+    },
+    PageBlocked {
+        page_id: Uuid,
+        candidate_id: Uuid,
+    },
+    PageMediaChanged {
+        page_id: Uuid,
+    },
+    PageShareRequested {
+        page_id: Uuid,
+    },
+    PageClosed {
+        page_id: Uuid,
+    },
+    ExternalInputState {
+        publication_id: Uuid,
+        #[serde(flatten)]
+        state: ExternalState,
+        #[serde(flatten)]
+        failure: Option<ExternalFailure>,
+    },
     PickerReady {
         request_id: String,
         capture_id: Uuid,
@@ -49,8 +80,76 @@ pub enum ControlEvent {
     },
 }
 
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum ExternalState {
+    Waiting,
+    Prepared(ExternalSource),
+    Live(ExternalSource),
+    Closed,
+    Error,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSource {
+    pub(super) capture_id: Uuid,
+    pub(super) session_id: Uuid,
+    pub(super) codec: VideoCodec,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum ExternalFailure {
+    RoomUnavailable,
+    ExternalInputFailed,
+    ExternalVideoOfferUnsupported,
+    ExternalVideoFormatUnsupported {
+        #[serde(
+            rename = "unsupportedVideoFormat",
+            skip_serializing_if = "Option::is_none"
+        )]
+        format: Option<UnsupportedVideoFormat>,
+    },
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateCatalog {
+    pub page_id: Uuid,
+    pub url: String,
+    pub candidates: Vec<CandidateDescription>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub struct CandidateDescription {
+    pub id: Uuid,
+    #[serde(rename = "pageURL")]
+    pub page_url: Option<String>,
+    pub title: String,
+    pub url: Option<String>,
+    pub duration: Option<f64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaEvent {
+    Emptied,
+    Loadedmetadata,
+    Loadeddata,
+    Play,
+    Playing,
+    Pause,
+    Seeked,
+    Ratechange,
+    Volumechange,
+    Ended,
+    Waiting,
+    Error,
+}
+
 impl ControlEvent {
-    pub(super) fn into_value(self) -> Value {
+    pub(crate) fn into_value(self) -> Value {
         serde_json::to_value(self).expect("control event serializes to JSON")
     }
 }
@@ -85,6 +184,38 @@ mod tests {
                 stop_shortcut: None,
                 stop_shortcut_label,
             },
+        };
+        let identity = Some((capture_id, Uuid::from_u128(3)));
+        let external = |active, prepared, closed, error, format| {
+            crate::app::external_input_event(
+                publication_id,
+                active,
+                prepared,
+                closed,
+                error,
+                format,
+            )
+        };
+        let format = Some(UnsupportedVideoFormat {
+            codec: "h264",
+            profile_idc: 110,
+            constraint_flags: 0,
+            level_idc: 52,
+        });
+        let page_id = Uuid::from_u128(1);
+        let candidate_id = Uuid::from_u128(2);
+        let catalog = |page_url, url, duration| {
+            ControlEvent::PageCandidates(CandidateCatalog {
+                page_id,
+                url: "https://site.test/open".into(),
+                candidates: vec![CandidateDescription {
+                    id: candidate_id,
+                    title: "Video".into(),
+                    page_url,
+                    url,
+                    duration,
+                }],
+            })
         };
         for (event, expected) in [
             (
@@ -163,6 +294,106 @@ mod tests {
             (
                 capture_end_event(publication_id, capture_id, Some(Err("ended".into()))),
                 r#"{"captureId":"00000000-0000-0000-0000-000000000002","failed":true,"publicationId":"00000000-0000-0000-0000-000000000001","type":"capture_ended"}"#,
+            ),
+            (
+                external(None, None, false, None, None),
+                r#"{"publicationId":"00000000-0000-0000-0000-000000000001","state":"waiting","type":"external_input_state"}"#,
+            ),
+            (
+                external(identity, identity, true, None, None),
+                r#"{"publicationId":"00000000-0000-0000-0000-000000000001","state":"closed","type":"external_input_state"}"#,
+            ),
+            (
+                external(None, identity, false, None, None),
+                r#"{"captureId":"00000000-0000-0000-0000-000000000002","codec":"h264","publicationId":"00000000-0000-0000-0000-000000000001","sessionId":"00000000-0000-0000-0000-000000000003","state":"prepared","type":"external_input_state"}"#,
+            ),
+            (
+                external(identity, None, false, None, None),
+                r#"{"captureId":"00000000-0000-0000-0000-000000000002","codec":"h264","publicationId":"00000000-0000-0000-0000-000000000001","sessionId":"00000000-0000-0000-0000-000000000003","state":"live","type":"external_input_state"}"#,
+            ),
+            (
+                external(None, None, true, Some("room_unavailable"), None),
+                r#"{"error":"room_unavailable","publicationId":"00000000-0000-0000-0000-000000000001","state":"closed","type":"external_input_state"}"#,
+            ),
+            (
+                external(
+                    None,
+                    None,
+                    false,
+                    Some("external_video_offer_unsupported"),
+                    None,
+                ),
+                r#"{"error":"external_video_offer_unsupported","publicationId":"00000000-0000-0000-0000-000000000001","state":"error","type":"external_input_state"}"#,
+            ),
+            (
+                external(None, None, false, Some("decoder detail"), format),
+                r#"{"error":"external_input_failed","publicationId":"00000000-0000-0000-0000-000000000001","state":"error","type":"external_input_state"}"#,
+            ),
+            (
+                external(
+                    None,
+                    None,
+                    false,
+                    Some("external_video_format_unsupported"),
+                    None,
+                ),
+                r#"{"error":"external_video_format_unsupported","publicationId":"00000000-0000-0000-0000-000000000001","state":"error","type":"external_input_state"}"#,
+            ),
+            (
+                external(
+                    identity,
+                    None,
+                    false,
+                    Some("external_video_format_unsupported"),
+                    format,
+                ),
+                r#"{"captureId":"00000000-0000-0000-0000-000000000002","codec":"h264","error":"external_video_format_unsupported","publicationId":"00000000-0000-0000-0000-000000000001","sessionId":"00000000-0000-0000-0000-000000000003","state":"live","type":"external_input_state","unsupportedVideoFormat":{"codec":"h264","constraintFlags":0,"levelIdc":52,"profileIdc":110}}"#,
+            ),
+            (
+                ControlEvent::PageMediaChanged { page_id },
+                r#"{"pageId":"00000000-0000-0000-0000-000000000001","type":"page_media_changed"}"#,
+            ),
+            (
+                ControlEvent::PageSelectionLost {
+                    page_id,
+                    candidate_id,
+                },
+                r#"{"candidateId":"00000000-0000-0000-0000-000000000002","pageId":"00000000-0000-0000-0000-000000000001","type":"page_selection_lost"}"#,
+            ),
+            (
+                ControlEvent::PageSample {
+                    page_id,
+                    candidate_id,
+                    event: MediaEvent::Loadedmetadata,
+                },
+                r#"{"candidateId":"00000000-0000-0000-0000-000000000002","event":"loadedmetadata","pageId":"00000000-0000-0000-0000-000000000001","type":"page_sample"}"#,
+            ),
+            (
+                ControlEvent::PageShareRequested { page_id },
+                r#"{"pageId":"00000000-0000-0000-0000-000000000001","type":"page_share_requested"}"#,
+            ),
+            (
+                ControlEvent::PageClosed { page_id },
+                r#"{"pageId":"00000000-0000-0000-0000-000000000001","type":"page_closed"}"#,
+            ),
+            (
+                ControlEvent::PageBlocked {
+                    page_id,
+                    candidate_id,
+                },
+                r#"{"candidateId":"00000000-0000-0000-0000-000000000002","pageId":"00000000-0000-0000-0000-000000000001","type":"page_blocked"}"#,
+            ),
+            (
+                catalog(None, None, None),
+                r#"{"candidates":[{"duration":null,"id":"00000000-0000-0000-0000-000000000002","pageURL":null,"title":"Video","url":null}],"pageId":"00000000-0000-0000-0000-000000000001","type":"page_candidates","url":"https://site.test/open"}"#,
+            ),
+            (
+                catalog(
+                    Some("https://site.test/view".into()),
+                    Some("https://site.test/video".into()),
+                    Some(30.5),
+                ),
+                r#"{"candidates":[{"duration":30.5,"id":"00000000-0000-0000-0000-000000000002","pageURL":"https://site.test/view","title":"Video","url":"https://site.test/video"}],"pageId":"00000000-0000-0000-0000-000000000001","type":"page_candidates","url":"https://site.test/open"}"#,
             ),
         ] {
             assert_eq!(event.into_value().to_string(), expected);

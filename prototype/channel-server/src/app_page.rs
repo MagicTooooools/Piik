@@ -1,6 +1,7 @@
 //! Page players belong to one approved App WebSocket, never to website messages.
 #[path = "app_page/mpd_selection.rs"]
 mod mpd_selection;
+use crate::app::ControlEvent;
 use anyhow::{anyhow, bail, ensure, Result};
 use futures_util::{
     future::{AbortHandle, AbortRegistration, Abortable, BoxFuture},
@@ -401,7 +402,8 @@ impl Connection {
             removed
         };
         drop(removed); // Cancels this reader's in-flight origin reads before notifying the page.
-        self.events.send(serde_json::json!({"type":"page_media_changed","pageId":page}));
+        self.events
+            .send(ControlEvent::PageMediaChanged { page_id: page }.into_value());
     }
     pub fn stop_media(&self, page: Uuid) {
         self.media.lock().unwrap().remove(&(page, None));
@@ -509,7 +511,9 @@ impl Connection {
                         'registrations: loop {
                             let _ = retired.wait_for(|value| *value).await;
                             let Some(connection) = owner.upgrade() else { return; };
-                            connection.events.send(json!({"type":"page_media_changed","pageId":page}));
+                            connection.events.send(
+                                ControlEvent::PageMediaChanged { page_id: page }.into_value(),
+                            );
                             drop(connection);
                             let Some(ready) = ready.as_mut() else { break; };
                             loop {
@@ -527,7 +531,10 @@ impl Connection {
                                     active.source.session_id = provider.session_id;
                                     retired = provider.retired;
                                     active.provider_retired = retired.clone();
-                                    connection.events.send(json!({"type":"page_media_changed","pageId":page}));
+                                    connection.events.send(
+                                        ControlEvent::PageMediaChanged { page_id: page }
+                                            .into_value(),
+                                    );
                                     break;
                                 }
                                 if ready.changed().await.is_err() { break 'registrations; }
