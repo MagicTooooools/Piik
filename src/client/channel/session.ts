@@ -829,13 +829,13 @@ export class ChannelSession {
         && canRead(publication.roomId) && !freshBindings.has(publication.roomId)))),
     });
     for (const [id, waiting] of this.following.waitingSources()) {
-      if (this.following.settleWait(id, waiting, state, previous)) {
+      const next = state.watchActivities.find(activity => activity.id === id);
+      const joined = state.watchSubscriptions.some(sub => sub.id === id);
+      const player = this.watchPlayer(id);
+      if (this.following.settleWait(id, waiting, { present: !!next, joined, playing: !!player }, state, previous) || !next) {
         this.patch({});
         continue;
       }
-      const next = state.watchActivities.find(activity => activity.id === id)!;
-      const joined = state.watchSubscriptions.some(sub => sub.id === id);
-      const player = this.watchPlayer(id);
       if (nextWatches.includes(next) || restoring && !player && (waiting.browser || !joined)) {
         const socket = this.socket;
         const opening = waiting.browser ? this.openWatchVideo(id, waiting.preference, true) : this.request({ type: "join_watch", roomId: waiting.roomId, id, mode: "direct" }, undefined, waiting.roomId);
@@ -859,7 +859,7 @@ export class ChannelSession {
     }
     for (const [id, follow] of this.following.entries()) {
       const player = this.watchPlayer(id);
-      if (player && follow.routes) void this.followWatchFailure(id, player);
+      if (player) { if (follow.routes) void this.followWatchFailure(id, player); }
       else this.following.retireIfGone(id, state);
     }
     for (const next of nextScreens) {

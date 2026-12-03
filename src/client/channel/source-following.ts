@@ -57,9 +57,9 @@ export class SourceFollowing {
   }
   waitingIds() { return new Set([...this.waitingSources()].map(([id]) => id)); }
 
-  /** A source that is gone and plays nowhere here: a followed record ends, and one the page left stays until the room names neither it nor a successor, taking no routes further. */
+  /** Asked for a source nothing plays here. Once it is gone: a followed record ends, and one the page left stays until the room names neither it nor a successor, taking no routes further. */
   retireIfGone(id: string, state: ChannelSnapshot): void {
-    if (this.hasPlayer(id) || state.watchActivities.some(activity => activity.id === id)) return;
+    if (state.watchActivities.some(activity => activity.id === id)) return;
     const follow = this.intents.get(id)!;
     if (follow.state === "followed" && !follow.confirmed) this.intents.delete(id);
     else delete follow.routes;
@@ -169,15 +169,16 @@ export class SourceFollowing {
       delete value.routes;
     } else if (roomId) this.intents.set(id, { roomId, state: "followed", preference: mode });
   }
-  settleWait(id: string, waiting: WaitingSource, state: ChannelSnapshot, previous: ChannelSnapshot | undefined): boolean {
-    const present = state.watchActivities.some(activity => activity.id === id);
-    const joined = state.watchSubscriptions.some(sub => sub.id === id);
-    if (!present || !canFollowInRoom(state, waiting.roomId) || (!joined && previous?.watchSubscriptions.some(sub => sub.id === id))
-      || waiting.browser && joined && this.hasPlayer(id)) {
-      this.stopWaiting(id, waiting);
-      return true;
-    }
-    return false;
+  /**
+   * A wait ends when its activity is gone, its room can no longer be followed, the room took back a subscription this
+   * page had, or a browser successor is both joined and playing here. The caller passes what it has just read.
+   */
+  settleWait(id: string, waiting: WaitingSource, seen: { present: boolean; joined: boolean; playing: boolean },
+    state: ChannelSnapshot, previous: ChannelSnapshot | undefined): boolean {
+    if (seen.present && canFollowInRoom(state, waiting.roomId) && (seen.joined || !previous?.watchSubscriptions.some(sub => sub.id === id))
+      && !(waiting.browser && seen.joined && seen.playing)) return false;
+    this.stopWaiting(id, waiting);
+    return true;
   }
   /** A successor no longer waits: what the page or the person chose for it stays while it is followed. */
   stopWaiting(id: string, { roomId, preference, routes }: WaitingSource): void {
