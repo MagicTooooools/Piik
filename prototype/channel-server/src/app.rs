@@ -247,13 +247,11 @@ impl CaptureCatalogKind {
     }
 }
 
-fn control_event_message(pages: &page::Connection, event: Value) -> Message {
-    if event["type"] == "page_closed" {
-        if let Some(page_id) = event["pageId"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
-            pages.close_page(page_id);
-        }
+fn control_event_message(pages: &page::Connection, event: ControlEvent) -> Message {
+    if let ControlEvent::PageClosed { page_id } = event {
+        pages.close_page(page_id);
     }
-    Message::Text(event.to_string().into())
+    Message::Text(event.into_value().to_string().into())
 }
 
 fn null_reply(
@@ -1620,8 +1618,12 @@ async fn connection(
                         continue;
                     }
                     events = captures.next() => {
-                        for event in events {
-                            send_control(&mut writer, event).await?;
+                        for item in events {
+                            let frame = match item {
+                                captures::CaptureOutput::Event(event) => event.into_value(),
+                                captures::CaptureOutput::Reply(reply) => reply,
+                            };
+                            send_control(&mut writer, frame).await?;
                         }
                         continue;
                     }
@@ -1941,7 +1943,7 @@ async fn connection(
                         match captures.cancel_external_input(publication_id) {
                             Ok(event) => {
                                 if let Some(event) = event {
-                                    timeout(IO_TIMEOUT, writer.send(Message::Text(event.to_string().into()))).await??;
+                                    send_control(&mut writer, event.into_value()).await?;
                                 }
                                 Ok(Value::Null)
                             }
@@ -1988,13 +1990,13 @@ async fn connection(
                     }
                     Operation::StopCapture { publication_id, capture_id: None, successor_watch_id: None } => {
                         if let Some(event) = captures.retire_page_capture(publication_id) {
-                            send_control(&mut writer, event).await?;
+                            send_control(&mut writer, event.into_value()).await?;
                         }
                         Ok(Value::Null)
                     }
                     Operation::StopSelectedCapture { capture_id } => {
                         if let Some(event) = captures.stop_selected(capture_id) {
-                            send_control(&mut writer, event).await?;
+                            send_control(&mut writer, event.into_value()).await?;
                         }
                         Ok(Value::Null)
                     }
@@ -2052,7 +2054,7 @@ async fn connection(
                                             let _ = events.send(ControlEvent::PickerReady {
                                                 request_id: request.id.clone(),
                                                 capture_id: id,
-                                            }.into_value()).await;
+                                            }).await;
                                             update.await
                                         }
                                     };
@@ -4268,21 +4270,27 @@ mod tests {
     fn external_candidate_failure_preserves_the_active_source_projection() {
         let publication = Uuid::new_v4();
         let active = (Uuid::new_v4(), Uuid::new_v4());
-        let event = external_input_event(
+        let event = json!(external_input_event(
             publication,
             Some(active),
             None,
             false,
             Some("external_input_failed"),
             None,
-        )
-        .into_value();
+        ));
         assert_eq!(event["state"], "live");
         assert_eq!(event["captureId"], json!(active.0));
         assert_eq!(event["sessionId"], json!(active.1));
         assert_eq!(event["error"], "external_input_failed");
         assert_eq!(
-            external_input_event(publication, None, None, false, None, None).into_value()["state"],
+            json!(external_input_event(
+                publication,
+                None,
+                None,
+                false,
+                None,
+                None
+            ))["state"],
             "waiting"
         );
         for (reason, expected) in [
@@ -4293,13 +4301,19 @@ mod tests {
             ("external_video_offer_unsupported", "external_video_offer_unsupported"),
             ("private decoder detail", "external_input_failed"),
         ] {
-            let failed = external_input_event(publication, None, None, false, Some(reason), None)
-                .into_value();
+            let failed = json!(external_input_event(
+                publication,
+                None,
+                None,
+                false,
+                Some(reason),
+                None
+            ));
             assert_eq!(failed["state"], "error");
             assert_eq!(failed["error"], expected);
         }
         let closed =
-            external_input_event(publication, Some(active), None, true, None, None).into_value();
+            json!(external_input_event(publication, Some(active), None, true, None, None));
         assert_eq!(closed["state"], "closed");
         assert!(closed.get("captureId").is_none());
     }
@@ -4311,27 +4325,25 @@ mod tests {
         let format = Some(piik_channel_native::peer::UnsupportedVideoFormat {
             codec: "h264", profile_idc: 110, constraint_flags: 0, level_idc: 52,
         });
-        let event = external_input_event(
+        let event = json!(external_input_event(
             publication,
             Some(active),
             None,
             false,
             Some("external_video_format_unsupported"),
             format,
-        )
-        .into_value();
+        ));
         assert_eq!(event["state"], "live");
         assert_eq!(event["captureId"], json!(active.0));
         assert_eq!(event["unsupportedVideoFormat"], json!({"codec":"h264","profileIdc":110,"constraintFlags":0,"levelIdc":52}));
-        let unrelated = external_input_event(
+        let unrelated = json!(external_input_event(
             publication,
             None,
             None,
             false,
             Some("private decoder detail"),
             format,
-        )
-        .into_value();
+        ));
         assert_eq!(unrelated["error"], "external_input_failed");
         assert!(unrelated.get("unsupportedVideoFormat").is_none());
     }

@@ -1055,8 +1055,7 @@ pub fn observe(
                         {
                             let mut media = media.borrow_mut();
                             if media.observe_redirect(uri, target.to_string()) {
-                                events
-                                    .send(ControlEvent::PageMediaChanged { page_id }.into_value());
+                                events.send(ControlEvent::PageMediaChanged { page_id });
                             }
                         }
                         return Ok(());
@@ -1104,7 +1103,7 @@ pub fn observe(
                         })();
                     let mut media = media.borrow_mut();
                     if media.observe_response(uri, (format, size, mime, request_context)) {
-                        events.send(ControlEvent::PageMediaChanged { page_id }.into_value());
+                        events.send(ControlEvent::PageMediaChanged { page_id });
                     }
                     Ok(())
                 })),

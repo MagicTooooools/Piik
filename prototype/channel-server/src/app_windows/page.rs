@@ -211,7 +211,7 @@ impl Page {
             .map_or(self.root, |c| c.view)
     }
     fn emit(&self, event: ControlEvent) {
-        self.events.send(event.into_value());
+        self.events.send(event);
     }
     fn record_retirement(&self, reason: &'static str) {
         piik_channel_native::diagnostics::app_retired(self.owner, Some(self.id), reason);
@@ -1493,7 +1493,10 @@ async fn cancelled_prepare_and_queued_close_release_native_windows() {
     );
     pages.publish(window, reply);
     assert!(pages.pages.is_empty());
-    assert_eq!(events.try_recv().unwrap()["type"], "page_closed");
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        ControlEvent::PageClosed { .. }
+    ));
 
     let mut loaded = Box::pin(connection.request(prepare.clone()));
     assert!(futures_util::poll!(&mut loaded).is_pending());
@@ -1526,7 +1529,7 @@ async fn cancelled_prepare_and_queued_close_release_native_windows() {
     send(&mut pages, sample("blob:second"));
     assert!(pages.pages.is_empty());
     assert!(
-        std::iter::from_fn(|| events.try_recv().ok()).any(|event| event["type"] == "page_closed")
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event, ControlEvent::PageClosed { .. }))
     );
 
     let mut retry = Box::pin(connection.request(prepare));
@@ -1622,6 +1625,7 @@ async fn cancelled_prepare_and_queued_close_release_native_windows() {
                 pages.command(command, target, proxy.clone());
             }
             for event in std::iter::from_fn(|| events.try_recv().ok()) {
+                let event = json!(event);
                 assert_ne!(event["type"], "page_closed", "page closed during {stage}");
                 assert_ne!(event["type"], "page_selection_lost", "selection lost during {stage}");
                 complete |= done(pages, Some(&event));
@@ -1742,7 +1746,7 @@ async fn cancelled_prepare_and_queued_close_release_native_windows() {
 
     let page = pages.pages.values().next().unwrap();
     let opener_view = page.root;
-    let catalog = ControlEvent::PageCandidates(page.reported.clone().unwrap()).into_value();
+    let catalog = json!(ControlEvent::PageCandidates(page.reported.clone().unwrap()));
     assert_eq!(catalog["url"], fixture_url);
     assert_eq!(catalog["candidates"].as_array().unwrap().len(), 1);
     assert_eq!(catalog["candidates"][0]["id"], json!(candidate));
@@ -1764,10 +1768,10 @@ async fn cancelled_prepare_and_queued_close_release_native_windows() {
         &BTreeMap::from([(child, child_url)]),
     );
     assert_eq!(
-        ControlEvent::PageCandidates(remaining).into_value(),
+        json!(ControlEvent::PageCandidates(remaining)),
         catalog
     );
-    assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
     // A frame can report candidate loss before the next catalog, or the catalog can arrive first.
     let mut read = Box::pin(connection.request(Operation::PageRead { page_id, candidate_id: Some(candidate) }));
@@ -1786,14 +1790,14 @@ async fn cancelled_prepare_and_queued_close_release_native_windows() {
     assert!(futures_util::poll!(&mut select).is_pending());
     pages.operation(commands.try_recv().unwrap(), &target, target.create_proxy());
     // Selecting the same player keeps the published catalog until its candidate disappears.
-    assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     pages.message(child, &json!({
         "kind":"candidates", "document":child_frame, "frame":child_frame,
         "candidates":[], "removed":[child_media]
     }).to_string());
     let catalog_error = select.await.unwrap_err().to_string();
-    let selection_lost = events.try_recv().unwrap();
-    let empty_catalog = events.try_recv().unwrap();
+    let selection_lost = json!(events.try_recv().unwrap());
+    let empty_catalog = json!(events.try_recv().unwrap());
     let page = pages.pages.values().next().unwrap();
     let retired = page.views.borrow()[&child].media.borrow().retired.subscribe();
     assert!(!*retired.borrow(), "media lifetime already retired before page close");
@@ -1805,7 +1809,10 @@ async fn cancelled_prepare_and_queued_close_release_native_windows() {
     pages.operation(commands.try_recv().unwrap(), &target, target.create_proxy());
     assert!(pages.pages.is_empty());
     assert!(*retired.borrow());
-    assert_eq!(events.try_recv().unwrap()["type"], "page_closed");
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        ControlEvent::PageClosed { .. }
+    ));
     drop(pages);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut pump_events = 0;
@@ -1932,27 +1939,25 @@ mod candidate_tests {
         // about:blank is excluded from the per-window navigable addresses.
         let mut addresses = BTreeMap::from([(popup, popup_url.to_owned())]);
         let mut candidates = BTreeMap::from([(id, candidate)]);
-        let event = ControlEvent::PageCandidates(candidate_catalog(
+        let event = json!(ControlEvent::PageCandidates(candidate_catalog(
             page_id,
             opener,
             requested_url,
             &candidates,
             &addresses,
-        ))
-        .into_value();
+        )));
         assert_eq!(event["candidates"][0]["pageURL"], popup_url);
         assert_eq!(event["url"], requested_url);
 
         addresses.remove(&popup);
         candidates.remove(&id);
-        let event = ControlEvent::PageCandidates(candidate_catalog(
+        let event = json!(ControlEvent::PageCandidates(candidate_catalog(
             page_id,
             opener,
             requested_url,
             &candidates,
             &addresses,
-        ))
-        .into_value();
+        )));
         assert_eq!(event, json!({"type":"page_candidates","pageId":page_id,"url":requested_url,"candidates":[]}));
     }
     #[test]

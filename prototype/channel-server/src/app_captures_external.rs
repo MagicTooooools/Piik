@@ -75,7 +75,7 @@ impl PageCaptures<'_> {
     pub(super) fn finish_authorization(
         &mut self,
         (id, publication_id, room_id, cancel, authority): Authorization,
-    ) -> Vec<Value> {
+    ) -> Vec<CaptureOutput> {
         let cancelled = cancel.is_aborted();
         if !cancelled {
             if let Some(capture) = self.publications.get_mut(&publication_id) {
@@ -121,7 +121,7 @@ impl PageCaptures<'_> {
     pub(super) fn finish_revocation(
         &mut self,
         (publication_id, permit_id): (Uuid, Uuid),
-    ) -> Vec<Value> {
+    ) -> Vec<CaptureOutput> {
         if !self
             .external_page
             .permits
@@ -131,11 +131,11 @@ impl PageCaptures<'_> {
             return Vec::new();
         }
         self.external_page.remove(publication_id);
-        let event = external_input_event(publication_id, None, None, true, None, None).into_value();
-        vec![event]
+        let event = external_input_event(publication_id, None, None, true, None, None);
+        vec![CaptureOutput::Event(event)]
     }
 
-    pub(super) fn finish_request(&mut self, request: whip::Request) -> Vec<Value> {
+    pub(super) fn finish_request(&mut self, request: whip::Request) -> Vec<CaptureOutput> {
         match request {
             whip::Request::Inspect {
                 permit,
@@ -221,7 +221,7 @@ impl PageCaptures<'_> {
     pub(super) fn finish_offer(
         &mut self,
         (permit, cancel, response, prepared): Offer,
-    ) -> Vec<Value> {
+    ) -> Vec<CaptureOutput> {
         let publication_id = permit.publication;
         if cancel.is_aborted() || permit.stopped() || response.is_closed() {
             if !cancel.is_aborted() {
@@ -292,7 +292,7 @@ impl PageCaptures<'_> {
                 }
                 let event =
                     capture.external_event(publication_id, false, retired, Some(&reason), None);
-                return vec![event];
+                return vec![CaptureOutput::Event(event)];
             }
         }
 
@@ -302,7 +302,7 @@ impl PageCaptures<'_> {
     pub(super) fn finish_ready(
         &mut self,
         (permit, generation, result): Readiness,
-    ) -> Vec<Value> {
+    ) -> Vec<CaptureOutput> {
         let publication_id = permit.publication;
         let Some(capture) = self.publications.get_mut(&publication_id) else {
             drop(result);
@@ -340,13 +340,13 @@ impl PageCaptures<'_> {
                 capture.external_event(publication_id, false, retired, Some(&error), format)
             }
         };
-        vec![event]
+        vec![CaptureOutput::Event(event)]
     }
 
     pub(super) fn finish_end(
         &mut self,
         (publication_id, generation, ended): ExternalEnd,
-    ) -> Vec<Value> {
+    ) -> Vec<CaptureOutput> {
         let Some(resource) = self.external_page.resources.get_mut(&generation) else {
             return Vec::new();
         };
@@ -363,6 +363,7 @@ impl PageCaptures<'_> {
         }
         self.retire_external(publication_id, generation)
             .into_iter()
+            .map(CaptureOutput::Event)
             .collect()
     }
 }
@@ -448,7 +449,7 @@ mod tests {
             match cause {
                 "page" => {
                     let event = captures.cancel_external_input(publication).unwrap().unwrap();
-                    assert_eq!(event["state"], "closed");
+                    assert_eq!(json!(event)["state"], "closed");
                     assert!(!captures.external_page.permits.contains_key(&publication));
                 }
                 "permit" => permit.revoke(),
@@ -535,8 +536,15 @@ mod tests {
                 .audio_settings = audio_settings;
             let event = captures.cancel_external_input(publication).unwrap().unwrap();
             assert_eq!(
-                event,
-                external_input_event(publication, None, None, true, None, None).into_value()
+                json!(event),
+                json!(external_input_event(
+                    publication,
+                    None,
+                    None,
+                    true,
+                    None,
+                    None
+                ))
             );
             let capture = captures.publications.get_mut(&publication).unwrap();
             assert!(capture.pending.is_none());

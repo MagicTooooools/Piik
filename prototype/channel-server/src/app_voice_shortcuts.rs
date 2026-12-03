@@ -317,10 +317,12 @@ mod windows {
         let after = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         tokio::time::sleep(Duration::from_millis(1_010)).await;
         for expected in ["toggle_microphone", "toggle_listening"] {
-            let event = tokio::time::timeout(Duration::from_secs(1), connection.next())
-                .await
-                .unwrap()
-                .into_value();
+            let event = serde_json::json!(tokio::time::timeout(
+                Duration::from_secs(1),
+                connection.next()
+            )
+            .await
+            .unwrap());
             assert_eq!(event["type"], "voice_shortcut");
             assert_eq!(event["action"], expected);
             let stamp = Duration::from_millis(event["activatedAtMs"].as_u64().unwrap());
